@@ -25,4 +25,24 @@ python tools/ayulite/cache_lifetime_probe.py
 
 Ожидаемый результат: восемь строк `PASS` и код завершения 0. Qt и подмодули для этой проверки не нужны. Она проверяет только логику очистки кэша, включая повторное кэширование при удалении сообщения из альбома.
 
-Для дальнейшей работы с полным клиентом потребуются подмодули и сторонние библиотеки. Исходные инструкции находятся в `docs/building-win.md` загруженной базы. Сборка клиента и измерение его памяти ещё не выполнены. [Область проверки и методика измерений](performance.md).
+## Сборка Windows x64
+
+Нужны MSVC v143 14.44, Windows SDK 10.0.26100.0, Python 3.12, CMake 3.31 и Ninja. Для полного выполнения штатного скрипта подготовки установите также ATL и MFC из компонентов Visual Studio. Подробный список есть в `docs/building-win.md` загруженной базы.
+
+Откройте x64 Native Tools Command Prompt for Visual Studio в каталоге `AyuLite-Source`. Используйте короткий путь к исходникам: глубоко вложенные каталоги могут превысить ограничения Windows.
+
+```bat
+set Platform=x64
+set CMAKE_BUILD_PARALLEL_LEVEL=2
+set NUMBER_OF_PROCESSORS=2
+git submodule update --init --recursive
+python Telegram/build/prepare/prepare.py silent
+python Telegram/configure.py -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release -DDESKTOP_APP_SPECIAL_TARGET=win64 -DDESKTOP_APP_ENABLE_LTO=ON -DDESKTOP_APP_DISABLE_AUTOUPDATE=ON -DTDESKTOP_API_ID=2040 -DTDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627
+cmake --build out --config Release --target Telegram --parallel 2
+```
+
+В команде указаны открытые параметры API из документации AyuGram. Для собственной публикации настройте параметры своего приложения Telegram.
+
+Выходной файл — `out/Release/AyuLite.exe`. Имя цели CMake остаётся `Telegram`. Автообновления по умолчанию отключены: у AyuLite пока нет собственного канала обновлений. `NuGet.Config` задаёт официальный источник пакета WebView2 только для этого проекта.
+
+[Область проверки и методика измерений](performance.md).

@@ -1,3 +1,82 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 506baab..a9d38d7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -19,8 +19,8 @@ endif()
+ project(Telegram
+     LANGUAGES C CXX
+     VERSION ${desktop_app_version_cmake}
+-    DESCRIPTION "AyuGram Desktop"
+-    HOMEPAGE_URL "https://ayugram.one"
++    DESCRIPTION "AyuLite Desktop"
++    HOMEPAGE_URL "https://github.com/DANIIL1253d/AyuLite-Desktop"
+ )
+ 
+ if (APPLE)
+@@ -43,6 +43,7 @@ if (NOT DESKTOP_APP_USE_PACKAGED AND WIN32)
+     set(Python3_EXECUTABLE ${CMAKE_CURRENT_SOURCE_DIR}/../ThirdParty/python/Scripts/python)
+ endif()
+ 
++set(DESKTOP_APP_DISABLE_AUTOUPDATE ON CACHE BOOL "Disable autoupdate.")
+ include(cmake/variables.cmake)
+ include(cmake/nice_target_sources.cmake)
+ include(cmake/target_compile_options_if_exists.cmake)
+@@ -55,6 +56,11 @@ include(cmake/validate_d3d_compiler.cmake)
+ include(cmake/target_prepare_qrc.cmake)
+ 
+ include(cmake/options.cmake)
++if (MSVC)
++    get_target_property(ayulite_link_options common_options INTERFACE_LINK_OPTIONS)
++    list(FILTER ayulite_link_options EXCLUDE REGEX "/LTCGOUT:>$")
++    set_property(TARGET common_options PROPERTY INTERFACE_LINK_OPTIONS "${ayulite_link_options}")
++endif()
+ include(cmake/external/qt/package.cmake)
+ 
+ set(desktop_app_skip_libs
+@@ -63,4 +69,8 @@ set(desktop_app_skip_libs
+ )
+ 
+ add_subdirectory(cmake)
++if (MSVC AND TARGET external_microtex_bundled)
++    set_property(TARGET external_microtex_bundled APPEND PROPERTY
++        INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${third_party_loc}/MicroTeX/src")
++endif()
+ add_subdirectory(Telegram)
+diff --git a/NuGet.Config b/NuGet.Config
+new file mode 100644
+index 0000000..765346e
+--- /dev/null
++++ b/NuGet.Config
+@@ -0,0 +1,7 @@
++<?xml version="1.0" encoding="utf-8"?>
++<configuration>
++  <packageSources>
++    <clear />
++    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
++  </packageSources>
++</configuration>
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index a957cfd..ab24b31 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -2571,7 +2571,7 @@ else()
+         set(bundle_identifier "one.ayugram.AyuGramDesktop")
+     endif()
+     set(bundle_entitlements "Telegram.entitlements")
+-    set(output_name "AyuGram")
++    set(output_name "AyuLite")
+ endif()
+ 
+ if (CMAKE_GENERATOR STREQUAL Xcode)
+@@ -2620,7 +2620,7 @@ get_property(is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+ if (APPLE
+     OR is_multi_config
+     OR NOT CMAKE_EXECUTABLE_SUFFIX STREQUAL ""
+-    OR NOT "${output_name}" STREQUAL "AyuGram")
++    OR NOT "${output_name}" STREQUAL "AyuLite")
+     set(output_folder ${CMAKE_BINARY_DIR})
+ else()
+     set(output_folder ${CMAKE_BINARY_DIR}/bin)
 diff --git a/Telegram/Resources/art/ayu/default/app.svg b/Telegram/Resources/art/ayu/default/app.svg
 index df2a706..ab0fd9e 100644
 --- a/Telegram/Resources/art/ayu/default/app.svg
@@ -2884,6 +2963,77 @@ zJG_1*4j?4lxcrV=ILc`vmIYWAK!$(}1JWuT00Bb`D1lHU&=5<ZNM+-|#3)M1V%ML<
 z0fd}vCYK(^P$q@e|HM-~Lqr(@(hNv5s!Tirqm1n>nHra|Q=0r2u~OwfRJyp(hZtie
 lGR+|XAGRT#Eb@@^{{cE8Rb2-@(4PPR002ovPDHLkV1mf7HD3S#
 
+diff --git a/Telegram/Resources/winrc/Telegram.rc b/Telegram/Resources/winrc/Telegram.rc
+index 07c4d93..d3f19c5 100644
+--- a/Telegram/Resources/winrc/Telegram.rc
++++ b/Telegram/Resources/winrc/Telegram.rc
+@@ -60,11 +60,11 @@ BEGIN
+     BEGIN
+         BLOCK "040904b0"
+         BEGIN
+-            VALUE "CompanyName", "Radolyn Labs"
+-            VALUE "FileDescription", "AyuGram Desktop"
++            VALUE "CompanyName", "AyuLite"
++            VALUE "FileDescription", "AyuLite Desktop"
+             VALUE "FileVersion", "7.2.9.0"
+             VALUE "LegalCopyright", "Copyright (C) 2014-2026"
+-            VALUE "ProductName", "AyuGram Desktop"
++            VALUE "ProductName", "AyuLite Desktop"
+             VALUE "ProductVersion", "7.2.9.0"
+         END
+     END
+diff --git a/Telegram/SourceFiles/_other/startup_task_win.cpp b/Telegram/SourceFiles/_other/startup_task_win.cpp
+index 7207f77..58cc719 100644
+--- a/Telegram/SourceFiles/_other/startup_task_win.cpp
++++ b/Telegram/SourceFiles/_other/startup_task_win.cpp
+@@ -46,7 +46,7 @@ int APIENTRY wWinMain(
+ 		ShellExecute(
+ 			nullptr,
+ 			nullptr,
+-			(directory + L"\\AyuGram.exe").c_str(),
++			(directory + L"\\AyuLite.exe").c_str(),
+ 			L"-autostart",
+ 			directory.data(),
+ 			SW_SHOWNORMAL);
+diff --git a/Telegram/SourceFiles/_other/updater_win.cpp b/Telegram/SourceFiles/_other/updater_win.cpp
+index 3e0787e..a9c164c 100644
+--- a/Telegram/SourceFiles/_other/updater_win.cpp
++++ b/Telegram/SourceFiles/_other/updater_win.cpp
+@@ -206,7 +206,7 @@ bool update() {
+ 					writeLog(L"Error: bad update, has Updater.exe! '" + tofname + L"' equal '" + updaterName + L"'");
+ 					delFolder();
+ 					return false;
+-				} else if (equal(tofname, updateTo + L"AyuGram.exe") && exeName != L"AyuGram.exe") {
++				} else if (equal(tofname, updateTo + L"AyuLite.exe") && exeName != L"AyuLite.exe") {
+ 					wstring fullBinaryPath = updateTo + exeName;
+ 					writeLog(L"Target binary found: '" + tofname + L"', changing to '" + fullBinaryPath + L"'");
+ 					tofname = fullBinaryPath;
+@@ -282,7 +282,7 @@ void updateRegistry() {
+ 		writeLog(L"Updating registry..");
+ 		versionStr[versionLen / 2] = 0;
+ 		HKEY rkey;
+-		LSTATUS status = RegOpenKeyEx(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{53F49750-6209-4FBF-9CA8-7A333C87D1ED}_is1", 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &rkey);
++		LSTATUS status = RegOpenKeyEx(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{3874ED08-6ED8-4C1C-BB5C-ECA4620058E2}_is1", 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &rkey);
+ 		if (status == ERROR_SUCCESS) {
+ 			writeLog(L"Checking registry install location..");
+ 			static const int bufSize = 4096;
+@@ -379,14 +379,14 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE prevInstance, LPWSTR cmdPara
+ 				exeName = args[i];
+ 				for (int j = 0, l = exeName.size(); j < l; ++j) {
+ 					if (exeName[j] == L'/' || exeName[j] == L'\\') {
+-						exeName = L"AyuGram.exe";
++						exeName = L"AyuLite.exe";
+ 						break;
+ 					}
+ 				}
+ 			}
+ 		}
+ 		if (exeName.empty()) {
+-			exeName = L"AyuGram.exe";
++			exeName = L"AyuLite.exe";
+ 		}
+ 		if (needupdate) writeLog(L"Need to update!");
+ 		if (autostart) writeLog(L"From autostart!");
 diff --git a/Telegram/SourceFiles/ayu/features/filters/filters_cache_controller.cpp b/Telegram/SourceFiles/ayu/features/filters/filters_cache_controller.cpp
 index 64b2cf3..4c497f2 100644
 --- a/Telegram/SourceFiles/ayu/features/filters/filters_cache_controller.cpp
@@ -2914,6 +3064,89 @@ index 7d48bc0..003bf1a 100644
  	FiltersCacheController::invalidate(item);
  }
  
+diff --git a/Telegram/SourceFiles/ayu/utils/windows_utils.cpp b/Telegram/SourceFiles/ayu/utils/windows_utils.cpp
+index a3db974..a45ed4b 100644
+--- a/Telegram/SourceFiles/ayu/utils/windows_utils.cpp
++++ b/Telegram/SourceFiles/ayu/utils/windows_utils.cpp
+@@ -47,9 +47,9 @@ void processIcon(QString shortcut, QString iconPath) {
+ 
+ void processLegacy(const QString &iconPath) {
+ 	const auto appdata = QDir::fromNativeSeparators(qgetenv("APPDATA"));
+-	auto shortcut = appdata + "/Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar/AyuGram Desktop.lnk";
++	auto shortcut = appdata + "/Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar/AyuLite Desktop.lnk";
+ 	if (!QFile::exists(shortcut)) {
+-		shortcut = appdata + "/Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar/AyuGram.lnk";
++		shortcut = appdata + "/Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar/AyuLite.lnk";
+ 	}
+ 	if (!QFile::exists(shortcut)) {
+ 		return;
+@@ -140,9 +140,9 @@ void processNewShortcuts(const QString &iconPath) {
+ 	}
+ 
+ 	const auto shortcuts = {
+-		path + u"AyuGram Desktop/AyuGram.lnk"_q,
+-		path + u"AyuGram/AyuGram.lnk"_q,
+-		path + u"AyuGram.lnk"_q,
++		path + u"AyuLite Desktop/AyuLite.lnk"_q,
++		path + u"AyuLite/AyuLite.lnk"_q,
++		path + u"AyuLite.lnk"_q,
+ 	};
+ 	for (const auto &shortcut : shortcuts) {
+ 		const auto native = QDir::toNativeSeparators(shortcut).toStdWString();
+diff --git a/Telegram/SourceFiles/core/application.cpp b/Telegram/SourceFiles/core/application.cpp
+index 6178f5d..0f1d710 100644
+--- a/Telegram/SourceFiles/core/application.cpp
++++ b/Telegram/SourceFiles/core/application.cpp
+@@ -2054,7 +2054,7 @@ void Application::RegisterUrlScheme() {
+ 		.arguments = arguments,
+ 		.protocol = u"tg"_q,
+ 		.protocolName = u"Telegram Link"_q,
+-		.shortAppName = u"AyuGram"_q,
++		.shortAppName = u"AyuLite"_q,
+ 		.longAppName = QCoreApplication::applicationName(),
+ 		.displayAppName = AppName.utf16(),
+ 		.displayAppDescription = AppName.utf16(),
+@@ -2065,7 +2065,7 @@ void Application::RegisterUrlScheme() {
+ 		.arguments = arguments,
+ 		.protocol = u"tonsite"_q,
+ 		.protocolName = u"TonSite Link"_q,
+-		.shortAppName = u"tdesktop"_q,
++		.shortAppName = u"AyuLite"_q,
+ 		.longAppName = QCoreApplication::applicationName(),
+ 		.displayAppName = AppName.utf16(),
+ 		.displayAppDescription = AppName.utf16(),
+diff --git a/Telegram/SourceFiles/core/launcher.cpp b/Telegram/SourceFiles/core/launcher.cpp
+index adfcd1e..0fbf444 100644
+--- a/Telegram/SourceFiles/core/launcher.cpp
++++ b/Telegram/SourceFiles/core/launcher.cpp
+@@ -340,7 +340,7 @@ void Launcher::init() {
+ 	prepareSettings();
+ 	initQtMessageLogging();
+ 
+-	QApplication::setApplicationName(u"AyuGramDesktop"_q);
++	QApplication::setApplicationName(u"AyuLiteDesktop"_q);
+ 
+ #if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+ 	// fallback session management is useless for tdesktop since it doesn't have
+diff --git a/Telegram/SourceFiles/core/version.h b/Telegram/SourceFiles/core/version.h
+index 3503dbe..0f38ae2 100644
+--- a/Telegram/SourceFiles/core/version.h
++++ b/Telegram/SourceFiles/core/version.h
+@@ -18,10 +18,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #endif // TDESKTOP_ALLOW_CLOSED_ALPHA
+ 
+ // used in Updater.cpp and Setup.iss for Windows
+-constexpr auto AppId = "{53F49750-6209-4FBF-9CA8-7A333C87D666}"_cs;
+-constexpr auto AppNameOld = "AyuGram for Windows"_cs;
+-constexpr auto AppName = "AyuGram Desktop"_cs;
+-constexpr auto AppFile = "AyuGram"_cs;
++constexpr auto AppId = "{3874ED08-6ED8-4C1C-BB5C-ECA4620058E2}"_cs;
++constexpr auto AppNameOld = "AyuLite for Windows"_cs;
++constexpr auto AppName = "AyuLite Desktop"_cs;
++constexpr auto AppFile = "AyuLite"_cs;
+ constexpr auto AppVersion = 7002009;
+ constexpr auto AppVersionStr = "7.2.9";
+ constexpr auto AppBetaVersion = false;
 diff --git a/Telegram/SourceFiles/data/data_session.cpp b/Telegram/SourceFiles/data/data_session.cpp
 index 0ad8f1f..8c621e0 100644
 --- a/Telegram/SourceFiles/data/data_session.cpp
@@ -2926,3 +3159,149 @@ index 0ad8f1f..8c621e0 100644
  	groups().unregisterMessage(item);
  	removeDependencyMessage(item);
  	for (auto i = begin(_highlightings); i != end(_highlightings);) {
+diff --git a/Telegram/SourceFiles/platform/win/specific_win.cpp b/Telegram/SourceFiles/platform/win/specific_win.cpp
+index 50808c4..bd35c5d 100644
+--- a/Telegram/SourceFiles/platform/win/specific_win.cpp
++++ b/Telegram/SourceFiles/platform/win/specific_win.cpp
+@@ -328,10 +328,10 @@ void psDoFixPrevious() {
+ 		HRESULT userDesktopRes = SHGetFolderPath(0, CSIDL_DESKTOPDIRECTORY, 0, SHGFP_TYPE_CURRENT, userDesktopFolder);
+ 		HRESULT commonDesktopRes = SHGetFolderPath(0, CSIDL_COMMON_DESKTOPDIRECTORY, 0, SHGFP_TYPE_CURRENT, commonDesktopFolder);
+ 		if (SUCCEEDED(userDesktopRes)) {
+-			userDesktopLnk = QString::fromWCharArray(userDesktopFolder) + "\\AyuGram.lnk";
++			userDesktopLnk = QString::fromWCharArray(userDesktopFolder) + "\\AyuLite.lnk";
+ 		}
+ 		if (SUCCEEDED(commonDesktopRes)) {
+-			commonDesktopLnk = QString::fromWCharArray(commonDesktopFolder) + "\\AyuGram.lnk";
++			commonDesktopLnk = QString::fromWCharArray(commonDesktopFolder) + "\\AyuLite.lnk";
+ 		}
+ 		QFile userDesktopFile(userDesktopLnk), commonDesktopFile(commonDesktopLnk);
+ 		if (QFile::exists(userDesktopLnk) && QFile::exists(commonDesktopLnk) && userDesktopLnk != commonDesktopLnk) {
+diff --git a/Telegram/SourceFiles/platform/win/windows_app_user_model_id.cpp b/Telegram/SourceFiles/platform/win/windows_app_user_model_id.cpp
+index 59b1f01..f6e54e2 100644
+--- a/Telegram/SourceFiles/platform/win/windows_app_user_model_id.cpp
++++ b/Telegram/SourceFiles/platform/win/windows_app_user_model_id.cpp
+@@ -26,9 +26,9 @@ const PROPERTYKEY pkey_AppUserModel_StartPinOption = { { 0x9F4C2855, 0x9F79, 0x4
+ const PROPERTYKEY pkey_AppUserModel_ToastActivator = { { 0x9F4C2855, 0x9F79, 0x4B39, { 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3 } }, 26 };
+ 
+ #ifdef OS_WIN_STORE
+-const WCHAR AppUserModelIdBase[] = L"AyuGram.AyuGramDesktop.Store";
++const WCHAR AppUserModelIdBase[] = L"AyuLite.AyuLiteDesktop.Store";
+ #else // OS_WIN_STORE
+-const WCHAR AppUserModelIdBase[] = L"AyuGram.AyuGramDesktop";
++const WCHAR AppUserModelIdBase[] = L"AyuLite.AyuLiteDesktop";
+ #endif // OS_WIN_STORE
+ 
+ } // namespace
+@@ -213,7 +213,7 @@ void CleanupShortcut() {
+ 		return;
+ 	}
+ 
+-	QString path = systemShortcutPath() + u"AyuGram.lnk"_q;
++	QString path = systemShortcutPath() + u"AyuLite.lnk"_q;
+ 	std::wstring p = QDir::toNativeSeparators(path).toStdWString();
+ 
+ 	DWORD attributes = GetFileAttributes(p.c_str());
+@@ -345,8 +345,8 @@ bool checkInstalled(QString path = {}) {
+ 		}
+ 	}
+ 
+-	const auto installed = u"AyuGram Desktop/AyuGram.lnk"_q;
+-	const auto old = u"AyuGram for Windows/AyuGram.lnk"_q;
++	const auto installed = u"AyuLite Desktop/AyuLite.lnk"_q;
++	const auto old = u"AyuLite for Windows/AyuLite.lnk"_q;
+ 	return validateShortcutAt(path + installed)
+ 		|| validateShortcutAt(path + old);
+ }
+@@ -358,7 +358,7 @@ bool ValidateShortcut() {
+ 	}
+ 
+ 	if (cAlphaVersion()) {
+-		path += u"AyuGramAlpha.lnk"_q;
++		path += u"AyuLiteAlpha.lnk"_q;
+ 		if (validateShortcutAt(path)) {
+ 			return true;
+ 		}
+@@ -367,7 +367,7 @@ bool ValidateShortcut() {
+ 			return true;
+ 		}
+ 
+-		path += u"AyuGram.lnk"_q;
++		path += u"AyuLite.lnk"_q;
+ 		if (validateShortcutAt(path)) {
+ 			return true;
+ 		}
+diff --git a/Telegram/SourceFiles/platform/win/windows_toast_activator.h b/Telegram/SourceFiles/platform/win/windows_toast_activator.h
+index 0c85942..23845a9 100644
+--- a/Telegram/SourceFiles/platform/win/windows_toast_activator.h
++++ b/Telegram/SourceFiles/platform/win/windows_toast_activator.h
+@@ -12,8 +12,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ 
+ #include "base/platform/win/wrl/wrl_implements_h.h"
+ 
+-// {F11932D3-6110-4BBC-9B02-B2EC07A1BD19}
+-class DECLSPEC_UUID("F11932D3-6110-4BBC-9B02-B2EC07A1BD19") ToastActivator
++// {550C8E9A-55D3-4B50-B15D-48817C7DAFED}
++class DECLSPEC_UUID("550C8E9A-55D3-4B50-B15D-48817C7DAFED") ToastActivator
+ 	: public ::Microsoft::WRL::RuntimeClass<
+ 		::Microsoft::WRL::RuntimeClassFlags<::Microsoft::WRL::ClassicCom>,
+ 		INotificationActivationCallback,
+diff --git a/Telegram/build/prepare/prepare.py b/Telegram/build/prepare/prepare.py
+index c71d293..516e3f0 100644
+--- a/Telegram/build/prepare/prepare.py
++++ b/Telegram/build/prepare/prepare.py
+@@ -478,7 +478,7 @@ win:
+     bash -c "pacman-key --init; pacman-key --populate; pacman -Syu --noconfirm"
+     pacman -Syu --noconfirm ^
+         make ^
+-        mingw-w64-x86_64-diffutils ^
++        diffutils ^
+         mingw-w64-x86_64-gperf ^
+         mingw-w64-x86_64-nasm ^
+         mingw-w64-x86_64-perl ^
+diff --git a/Telegram/build/setup.iss b/Telegram/build/setup.iss
+index 8ab1d00..cb1db90 100644
+--- a/Telegram/build/setup.iss
++++ b/Telegram/build/setup.iss
+@@ -1,9 +1,9 @@
+-#define MyAppShortName "AyuGram"
+-#define MyAppName "AyuGram Desktop"
+-#define MyAppPublisher "Radolyn Labs"
+-#define MyAppURL "https://github.com/AyuGram"
+-#define MyAppExeName "AyuGram.exe"
+-#define MyAppId "53F49750-6209-4FBF-9CA8-7A333C87D666"
++#define MyAppShortName "AyuLite"
++#define MyAppName "AyuLite Desktop"
++#define MyAppPublisher "AyuLite"
++#define MyAppURL "https://github.com/DANIIL1253d/AyuLite-Desktop"
++#define MyAppExeName "AyuLite.exe"
++#define MyAppId "3874ED08-6ED8-4C1C-BB5C-ECA4620058E2"
+ #define CurrentYear GetDateTimeString('yyyy','','')
+ 
+ [Setup]
+@@ -13,7 +13,7 @@
+ AppId={{{#MyAppId}}
+ AppName={#MyAppName}
+ AppVersion={#MyAppVersion}
+-AppCopyright={#MyAppPublisher} 2014-{#CurrentYear}
++AppCopyright=Telegram Desktop, AyuGram and AyuLite contributors
+ AppPublisher={#MyAppPublisher}
+ AppPublisherURL={#MyAppURL}
+ AppSupportURL={#MyAppURL}
+@@ -24,7 +24,7 @@ AllowNoIcons=yes
+ OutputDir={#ReleasePath}
+ SetupIconFile={#SourcePath}..\Resources\art\icon256.ico
+ UninstallDisplayName={#MyAppName}
+-UninstallDisplayIcon={app}\Telegram.exe
++UninstallDisplayIcon={app}\{#MyAppExeName}
+ Compression=lzma
+ SolidCompression=yes
+ DisableStartupPrompt=yes
+@@ -78,7 +78,7 @@ Name: "ua";      MessagesFile: "compiler:Languages\Ukrainian.isl"
+ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+ 
+ [Files]
+-Source: "{#ReleasePath}\Telegram.exe"; DestDir: "{app}"; Flags: ignoreversion
++Source: "{#ReleasePath}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+ Source: "{#ReleasePath}\Updater.exe"; DestDir: "{app}"; Flags: ignoreversion
+ #if MyBuildTarget != "winarm"
+ Source: "{#ReleasePath}\{#ModulesFolder}\d3d\d3dcompiler_47.dll"; DestDir: "{app}\{#ModulesFolder}\d3d"; Flags: ignoreversion
