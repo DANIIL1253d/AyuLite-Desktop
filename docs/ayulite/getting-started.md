@@ -1,6 +1,6 @@
 # Подготовка исходников
 
-На этом этапе GitHub-репозиторий содержит патч к AyuGram 7.2.9, значок и проверку очистки кэша. Полная исходная база загружается отдельно из репозитория AyuGram. Готового исполняемого файла пока нет.
+GitHub-репозиторий содержит патч к AyuGram 7.2.9, значок и проверку очистки кэша. Полная исходная база загружается отдельно из репозитория AyuGram. Windows x64 Release 7.2.9.0 собран и проверен тремя запусками с пустыми профилями; публикация бинарных релизов в GitHub ещё не настроена.
 
 В PowerShell, из пустого рабочего каталога:
 
@@ -37,12 +37,16 @@ set CMAKE_BUILD_PARALLEL_LEVEL=2
 set NUMBER_OF_PROCESSORS=2
 git submodule update --init --recursive
 python Telegram/build/prepare/prepare.py silent
-python Telegram/configure.py -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release -DDESKTOP_APP_SPECIAL_TARGET=win64 -DDESKTOP_APP_ENABLE_LTO=ON -DDESKTOP_APP_DISABLE_AUTOUPDATE=ON -DTDESKTOP_API_ID=2040 -DTDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627
+python Telegram/configure.py -G "Ninja Multi-Config" -DCMAKE_CONFIGURATION_TYPES=Release -DDESKTOP_APP_SPECIAL_TARGET=win64 -DDESKTOP_APP_ENABLE_LTO=OFF -DDESKTOP_APP_DISABLE_AUTOUPDATE=ON -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -DCMAKE_EXE_LINKER_FLAGS=/OPT:NOICF -DTDESKTOP_API_ID=2040 -DTDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627
 cmake --build out --config Release --target Telegram --parallel 2
 ```
 
 В команде указаны открытые параметры API из документации AyuGram. Для собственной публикации настройте параметры своего приложения Telegram.
 
 Выходной файл — `out/Release/AyuLite.exe`. Имя цели CMake остаётся `Telegram`. Автообновления по умолчанию отключены: у AyuLite пока нет собственного канала обновлений. `NuGet.Config` задаёт официальный источник пакета WebView2 только для этого проекта.
+
+Эта команда включает оптимизацию `/O2`, отключает LTO и отладочные символы. При LTO на машине с 16 ГБ RAM линковщик выделял больше 17 ГБ и почти всё время ожидал подкачку. Для сборки с символами уберите параметр `CMAKE_MSVC_DEBUG_INFORMATION_FORMAT`. Отсутствие PDB ограничивает разбор падений.
+
+Для отдельной LTO-сборки на машине с большим запасом памяти задайте `-DDESKTOP_APP_ENABLE_LTO=ON` и `"-DCMAKE_EXE_LINKER_FLAGS=/OPT:NOICF /CGTHREADS:1"`. Её выигрыш в скорости и памяти клиента ещё не измерен.
 
 [Область проверки и методика измерений](performance.md).
