@@ -37,11 +37,16 @@ pub struct App {
     drafts: HashMap<i64, Draft>,
     versions: Option<(i64, i32, Vec<String>)>,
     settings_open: bool,
+    settings_panel: crate::settings::Panel,
+    connection_route: String,
+    connection_error: Option<String>,
     logo: egui::TextureHandle,
     started: Instant,
     first_frame: Option<u128>,
     connected: Option<u128>,
     benchmark: Option<Duration>,
+    #[cfg(feature = "ui-preview")]
+    preview_requested: bool,
 }
 
 impl App {
@@ -59,8 +64,8 @@ impl App {
         style.visuals.extreme_bg_color = Color32::from_rgb(16, 25, 35);
         style.visuals.selection.bg_fill = Color32::from_rgb(40, 90, 119);
         style.visuals.selection.stroke.color = Color32::WHITE;
-        style.spacing.item_spacing = egui::vec2(10.0, 10.0);
-        style.spacing.button_padding = egui::vec2(14.0, 9.0);
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 8.0);
         style
             .text_styles
             .insert(egui::TextStyle::Body, egui::FontId::proportional(16.0));
@@ -90,6 +95,7 @@ impl App {
             ),
             Default::default(),
         );
+        let settings_panel = crate::settings::Panel::new(context, &logo);
         let mut fatal = invalid;
         let profile = if fatal.is_none() {
             match Profile::open(&root) {
@@ -137,12 +143,17 @@ impl App {
             next_before: None,
             drafts: HashMap::new(),
             versions: None,
-            settings_open: false,
+            settings_open: cfg!(feature = "ui-preview"),
+            settings_panel,
+            connection_route: "Определение сетевого маршрута…".into(),
+            connection_error: None,
             logo,
             started,
             first_frame: None,
             connected: None,
             benchmark,
+            #[cfg(feature = "ui-preview")]
+            preview_requested: false,
         }
     }
 
@@ -158,22 +169,45 @@ impl App {
         false
     }
 
+    fn set_stage(&mut self, stage: Stage) {
+        self.stage = stage;
+        self.status.clear();
+        if stage == Stage::Connecting {
+            self.secret.zeroize();
+            self.login = false;
+            self.dialogs.clear();
+            self.dialogs_done = false;
+            self.selected = None;
+            self.messages.0.clear();
+            self.versions = None;
+            self.request = self.request.wrapping_add(1);
+            self.busy = 0;
+        } else {
+            self.connection_error = None;
+        }
+        if stage != Stage::Connecting && self.connected.is_none() {
+            self.connected = Some(self.started.elapsed().as_millis());
+        }
+        if stage == Stage::Ready {
+            self.phone.zeroize();
+            self.secret.zeroize();
+            self.login = false;
+        }
+    }
+
     fn receive(&mut self) {
         while let Some(event) = self.backend.as_mut().and_then(|b| b.events.try_recv().ok()) {
             match event {
-                Event::Stage(stage) => {
-                    self.stage = stage;
-                    self.status.clear();
-                    if stage != Stage::Connecting && self.connected.is_none() {
-                        self.connected = Some(self.started.elapsed().as_millis());
+                Event::Stage(stage) => self.set_stage(stage),
+                Event::Status(status) => self.status = status,
+                Event::Network { route, error } => {
+                    if !route.is_empty() {
+                        self.connection_route = route;
                     }
-                    if stage == Stage::Ready {
-                        self.phone.zeroize();
-                        self.secret.zeroize();
-                        self.login = false;
+                    if error.is_some() {
+                        self.connection_error = error;
                     }
                 }
-                Event::Status(status) => self.status = status,
                 Event::Finished => self.busy = self.busy.saturating_sub(1),
                 Event::Fatal(error) => {
                     self.fatal = Some(error);
@@ -254,7 +288,28 @@ impl App {
             );
             ui.add_space(24.0);
             if self.stage == Stage::Connecting {
+                ui.spinner();
                 ui.label("Подключение к Telegram…");
+                ui.label(RichText::new(&self.connection_route).small().color(MUTED));
+                if let Some(error) = &self.connection_error {
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(error).color(Color32::from_rgb(240, 178, 142)),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.add_space(16.0);
+                if ui.button("Повторить подключение").clicked()
+                    && let Some(backend) = &self.backend
+                {
+                    backend.reconnect();
+                }
+                if ui.link("Настройки соединения").clicked() {
+                    self.settings_panel.page = crate::settings::Page::Connection;
+                    self.settings_open = true;
+                }
             } else if !self.login {
                 if ui.button("Войти в Telegram").clicked() {
                     self.login = true;
@@ -340,6 +395,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.heading("Диалоги");
                     if ui.button("Настройки").clicked() {
+                        self.settings_panel.page = crate::settings::Page::Main;
                         self.settings_open = true;
                     }
                 });
@@ -494,24 +550,29 @@ impl App {
     }
 
     fn settings(&mut self, context: &egui::Context) {
-        let mut open = self.settings_open;
         let previous = self.settings;
-        let mut changed = false;
-        egui::Window::new("Настройки AyuLite Rust").open(&mut open).resizable(false).show(context,|ui| {
-            ui.add_enabled_ui(self.busy == 0 && self.fatal.is_none(),|ui| {
-                changed |= ui.checkbox(&mut self.settings.ghost,"Ghost Mode").changed();
-                ui.label(RichText::new("Не отправлять отметки прочтения и статус онлайн. Отправленное сообщение всё равно видно собеседнику.").small().color(MUTED));
-                changed |= ui.checkbox(&mut self.settings.keep_deleted,"Сохранять удалённые тексты").changed();
-                changed |= ui.checkbox(&mut self.settings.keep_edits,"Сохранять историю правок").changed();
-            });
-            ui.separator();
-            ui.label("Архив содержит только тексты, которые успел получить этот клиент. Старые удалённые сообщения восстановить нельзя.");
-            ui.label(RichText::new("Настройки хранения действуют на новые события. Локальная история привязана к пользователю Windows.").small().color(MUTED));
-            ui.label(RichText::new("Сейчас доступны текстовые диалоги. Медиа, звонки, папки, реакции и полный набор AyuGram ещё не перенесены.").small().color(MUTED));
-            ui.hyperlink_to("Исходники проекта","https://github.com/DANIIL1253d/AyuLite-Desktop");
-        });
-        self.settings_open = open;
-        if changed {
+        let editable = self.busy == 0 && self.fatal.is_none() && self.profile.is_some();
+        let actions = self.settings_panel.show(
+            context,
+            &mut self.settings,
+            self.stage,
+            editable,
+            &self.connection_route,
+            self.connection_error.as_deref(),
+        );
+        if actions.close {
+            self.settings_open = false;
+        }
+        if actions.login {
+            self.settings_open = false;
+            self.login = true;
+        }
+        if actions.reconnect
+            && let Some(backend) = &self.backend
+        {
+            backend.reconnect();
+        }
+        if self.settings != previous {
             let saved = self
                 .profile
                 .as_ref()
@@ -519,8 +580,13 @@ impl App {
                 .and_then(|p| p.save_settings(self.settings));
             match saved {
                 Ok(()) => {
-                    if !self.send(Command::Settings(self.settings)) {
+                    if !self
+                        .backend
+                        .as_ref()
+                        .is_some_and(|b| b.configure(self.settings))
+                    {
                         self.settings = previous;
+                        self.status = "Сетевой поток остановлен. Перезапусти клиент".into();
                         if let Some(profile) = self.profile.as_ref() {
                             let _ = profile.save_settings(previous);
                         }
@@ -536,7 +602,39 @@ impl App {
 }
 
 impl App {
+    #[cfg(feature = "ui-preview")]
+    fn preview_capture(&mut self, context: &egui::Context) {
+        use eframe::icon_data::IconDataExt;
+        let Some(path) = std::env::var_os("AYULITE_PREVIEW_TO") else {
+            return;
+        };
+        let image = context.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = image {
+            let icon = egui::IconData {
+                width: image.width() as u32,
+                height: image.height() as u32,
+                rgba: image.pixels.iter().flat_map(|p| p.to_array()).collect(),
+            };
+            std::fs::write(path, icon.to_png_bytes().expect("Preview PNG encoding"))
+                .expect("Preview PNG output");
+            context.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            if !self.preview_requested && context.cumulative_pass_nr() >= 4 {
+                self.preview_requested = true;
+                context.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            }
+            context.request_repaint();
+        }
+    }
+
     fn render(&mut self, context: &egui::Context) {
+        #[cfg(feature = "ui-preview")]
+        self.preview_capture(context);
         if self.first_frame.is_none() {
             self.first_frame = Some(self.started.elapsed().as_millis());
         }
@@ -551,9 +649,12 @@ impl App {
         egui::TopBottomPanel::bottom("status").show(context, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("AyuLite Rust 0.1 · экспериментальная сборка")
-                        .small()
-                        .color(MUTED),
+                    RichText::new(format!(
+                        "AyuLite Rust {} · экспериментальная сборка",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .small()
+                    .color(MUTED),
                 );
                 if !self.status.is_empty() {
                     ui.label(
@@ -563,6 +664,7 @@ impl App {
                     );
                 }
                 if self.stage != Stage::Ready && ui.small_button("Настройки").clicked() {
+                    self.settings_panel.page = crate::settings::Page::Main;
                     self.settings_open = true;
                 }
             });
@@ -632,6 +734,88 @@ impl Drop for App {
 mod tests {
     use super::*;
     #[test]
+    fn reconnect_clears_login_secrets_but_preserves_unsent_drafts() {
+        let context = egui::Context::default();
+        let mut app = App::new(
+            &context,
+            PathBuf::new(),
+            Instant::now(),
+            None,
+            Some("fixture".into()),
+        );
+        app.drafts.entry(1).or_default().text = "Public unsent fixture".into();
+        for stage in [Stage::Code, Stage::Password] {
+            app.stage = stage;
+            app.secret = "Public synthetic secret".into();
+            app.login = true;
+            app.set_stage(Stage::Connecting);
+            assert!(
+                app.secret.is_empty(),
+                "reconnect kept the previous login secret"
+            );
+            assert!(!app.login);
+            app.set_stage(Stage::Phone);
+            assert!(app.secret.is_empty());
+            assert_eq!(app.drafts[&1].text, "Public unsent fixture");
+        }
+    }
+    #[test]
+    fn settings_exposes_telegram_sections_without_opening_an_account() {
+        let context = egui::Context::default();
+        let mut app = App::new(
+            &context,
+            PathBuf::new(),
+            Instant::now(),
+            None,
+            Some("fixture".into()),
+        );
+        app.fatal = None;
+        app.settings_open = true;
+        let mut text = String::new();
+        fn collect(shape: &egui::epaint::Shape, text: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(s) => {
+                    text.push_str(s.galley.text());
+                    text.push('\n');
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for _ in 0..2 {
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(760.0, 540.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.render(ctx),
+            );
+            for shape in output.shapes {
+                collect(&shape.shape, &mut text);
+            }
+        }
+        for label in [
+            "Настройки",
+            "Конфиденциальность",
+            "Настройки чатов",
+            "Продвинутые настройки",
+            "Язык",
+        ] {
+            assert!(text.contains(label), "missing settings section: {label}");
+        }
+        assert!(
+            app.settings_open,
+            "opening settings must not immediately dismiss the modal"
+        );
+    }
+    #[test]
     fn welcome_settings_and_chat_render_without_a_network_or_account() {
         let context = egui::Context::default();
         let mut app = App::new(
@@ -672,17 +856,26 @@ mod tests {
                 });
                 app.versions = Some((1, 1, vec!["Public old text".into()]));
             }
-            let output = context.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1100.0, 760.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| app.render(ctx),
-            );
-            assert!(!output.shapes.is_empty());
+            for size in [egui::vec2(1100.0, 760.0), egui::vec2(760.0, 540.0)] {
+                for page in [
+                    crate::settings::Page::Main,
+                    crate::settings::Page::AyuLite,
+                    crate::settings::Page::Privacy,
+                    crate::settings::Page::Advanced,
+                    crate::settings::Page::Connection,
+                    crate::settings::Page::About,
+                ] {
+                    app.settings_panel.page = page;
+                    let output = context.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                            ..Default::default()
+                        },
+                        |ctx| app.render(ctx),
+                    );
+                    assert!(!output.shapes.is_empty());
+                }
+            }
         }
     }
 }

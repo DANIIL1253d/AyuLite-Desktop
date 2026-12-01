@@ -13,6 +13,11 @@ pub use tcp::NetStream;
 /// Represents a socket address which may be proxied.
 #[derive(Debug, Clone)]
 pub enum ServerAddr {
+    /// HTTP CONNECT tunnel, with a proxy authority in host:port form.
+    HttpProxy {
+        address: std::net::SocketAddr,
+        proxy: String,
+    },
     /// Socket address whose connection should be proxied.
     #[cfg(feature = "proxy")]
     Proxied {

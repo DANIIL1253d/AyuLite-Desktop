@@ -1,6 +1,7 @@
 use crate::{
     archive::{Archive, Result},
     model::{MESSAGE_WINDOW, Message, older_cursor},
+    network::connection_proxy,
     policy::{ReadRequest, Settings, presence_request, read_request},
     session::ProtectedSession,
 };
@@ -25,6 +26,51 @@ use zeroize::Zeroizing;
 // shortcut: private prototype identity; use a dedicated Telegram API ID before public releases.
 const API_ID: i32 = 2040;
 const API_HASH: &str = "b18441a1ff607e10a989891a5462e627";
+
+#[derive(Clone, Copy)]
+struct Control {
+    settings: Settings,
+    generation: u64,
+}
+
+enum ConnectionAttempt {
+    Authorized(bool),
+    Failed(grammers_client::InvocationError),
+    TimedOut,
+    Changed(Control),
+    Stopped,
+}
+
+async fn connection_attempt<F>(
+    attempt: F,
+    control: &mut watch::Receiver<Control>,
+    timeout: Duration,
+) -> ConnectionAttempt
+where
+    F: std::future::Future<Output = std::result::Result<bool, grammers_client::InvocationError>>,
+{
+    tokio::select! {
+        result = tokio::time::timeout(timeout, attempt) => match result {
+            Ok(Ok(value)) => ConnectionAttempt::Authorized(value),
+            Ok(Err(error)) => ConnectionAttempt::Failed(error),
+            Err(_) => ConnectionAttempt::TimedOut,
+        },
+        changed = control.changed() => if changed.is_ok() {
+            ConnectionAttempt::Changed(*control.borrow_and_update())
+        } else { ConnectionAttempt::Stopped },
+    }
+}
+
+async fn wait_for_reconnect(configuration: &mut watch::Receiver<Control>, original: Control) {
+    while configuration.changed().await.is_ok() {
+        let next = *configuration.borrow_and_update();
+        if next.generation != original.generation
+            || next.settings.connection != original.settings.connection
+        {
+            return;
+        }
+    }
+}
 
 fn retry_delay(error: &grammers_client::InvocationError) -> Option<Duration> {
     match error {
@@ -70,7 +116,6 @@ pub enum Command {
         chat: i64,
         id: i32,
     },
-    Settings(Settings),
 }
 
 pub enum Event {
@@ -98,12 +143,17 @@ pub enum Event {
         versions: Vec<String>,
     },
     Fatal(String),
+    Network {
+        route: String,
+        error: Option<String>,
+    },
 }
 
 pub struct Backend {
     pub commands: mpsc::Sender<Command>,
     pub events: mpsc::Receiver<Event>,
     stop: watch::Sender<bool>,
+    control: watch::Sender<Control>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -116,6 +166,10 @@ impl Backend {
         let (commands, receiver) = mpsc::channel(16);
         let (sender, events) = mpsc::channel(32);
         let (stop, shutdown) = watch::channel(false);
+        let (control, configuration) = watch::channel(Control {
+            settings,
+            generation: 0,
+        });
         let thread = thread::Builder::new()
             .name("ayulite-network".into())
             .spawn(move || {
@@ -126,7 +180,7 @@ impl Backend {
                     Ok(runtime) => runtime.block_on(async {
                         let mut events = Events { sender, context };
                         if let Err(error) =
-                            run(profile, settings, receiver, shutdown, &mut events).await
+                            run(profile, receiver, shutdown, configuration, &mut events).await
                         {
                             events
                                 .send(Event::Fatal(format!("Ошибка клиента: {error}")))
@@ -144,8 +198,28 @@ impl Backend {
             commands,
             events,
             stop,
+            control,
             thread: Some(thread),
         })
+    }
+
+    pub fn configure(&self, settings: Settings) -> bool {
+        if self.control.is_closed() {
+            return false;
+        }
+        self.control.send_if_modified(|control| {
+            if control.settings == settings {
+                return false;
+            }
+            control.settings = settings;
+            true
+        });
+        true
+    }
+
+    pub fn reconnect(&self) {
+        self.control
+            .send_modify(|control| control.generation = control.generation.wrapping_add(1));
     }
 }
 
@@ -174,11 +248,67 @@ impl Events {
 
 async fn run(
     profile: PathBuf,
-    settings: Settings,
     mut commands: mpsc::Receiver<Command>,
     mut shutdown: watch::Receiver<bool>,
+    mut configuration: watch::Receiver<Control>,
     events: &mut Events,
 ) -> Result<()> {
+    loop {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        let control = *configuration.borrow_and_update();
+        events.send(Event::Stage(Stage::Connecting)).await;
+        let proxy = match connection_proxy(control.settings.connection) {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                events
+                    .send(Event::Network {
+                        route: "Прокси Windows".into(),
+                        error: Some(error.to_string()),
+                    })
+                    .await;
+                tokio::select! {
+                    _ = shutdown.changed() => return Ok(()),
+                    changed = configuration.changed() => if changed.is_err() { return Ok(()); },
+                }
+                continue;
+            }
+        };
+        events
+            .send(Event::Network {
+                route: proxy.as_ref().map_or_else(
+                    || "Прямое соединение".to_owned(),
+                    |p| format!("Прокси Windows · {p}"),
+                ),
+                error: None,
+            })
+            .await;
+        if !run_connection(
+            &profile,
+            control,
+            proxy,
+            &mut commands,
+            &mut shutdown,
+            &mut configuration,
+            events,
+        )
+        .await?
+        {
+            return Ok(());
+        }
+    }
+}
+
+async fn run_connection(
+    profile: &std::path::Path,
+    control: Control,
+    proxy: Option<String>,
+    commands: &mut mpsc::Receiver<Command>,
+    shutdown: &mut watch::Receiver<bool>,
+    configuration: &mut watch::Receiver<Control>,
+    events: &mut Events,
+) -> Result<bool> {
     let session = Arc::new(ProtectedSession::open(&profile.join("account.session"))?);
     let archive = Archive::open(&profile.join("messages.sqlite"))?;
     restore_checkpoint(&archive, &session).await?;
@@ -192,16 +322,17 @@ async fn run(
         ConnectionParams {
             device_model: "AyuLite Rust Desktop".into(),
             app_version: env!("CARGO_PKG_VERSION").into(),
+            http_proxy: proxy,
             ..Default::default()
         },
     );
-    let pool = tokio::spawn(runner.run());
+    let mut pool = tokio::spawn(runner.run());
     let client = Client::new(handle.clone());
     let mut worker = Worker {
         session: Arc::clone(&session),
         client: client.clone(),
         archive,
-        settings,
+        settings: control.settings,
         peers: HashMap::new(),
         dialogs: None,
         view: None,
@@ -212,16 +343,18 @@ async fn run(
         last_acked: None,
     };
     let mut pump = None;
+    let mut reconnect = configuration.clone();
     let result = tokio::select! {
-        result = worker.run(Arc::clone(&session), updates, &mut commands, &mut pump, events) => result,
-        _ = shutdown.changed() => Ok(()),
+        biased;
+        _ = shutdown.changed() => Ok(false),
+        _ = wait_for_reconnect(&mut reconnect, control) => Ok(true),
+        result = worker.run(Arc::clone(&session), updates, commands, &mut pump, configuration, events) => result,
     };
     if let Some(pump) = pump {
         pump.abort();
         let _ = pump.await;
     }
     worker.archive.rollback_batch()?;
-    let saved = session.flush();
     if worker.ready {
         let _ = tokio::time::timeout(
             Duration::from_secs(1),
@@ -230,8 +363,14 @@ async fn run(
         .await;
     }
     handle.quit();
-    let _ = tokio::time::timeout(Duration::from_secs(2), pool).await;
-    saved?;
+    if tokio::time::timeout(Duration::from_secs(2), &mut pool)
+        .await
+        .is_err()
+    {
+        pool.abort();
+        let _ = pool.await;
+    }
+    session.flush()?;
     result
 }
 
@@ -330,12 +469,18 @@ impl Worker {
         updates: tokio::sync::mpsc::Receiver<grammers_session::updates::UpdatesLike>,
         commands: &mut mpsc::Receiver<Command>,
         pump: &mut Option<tokio::task::JoinHandle<()>>,
+        configuration: &mut watch::Receiver<Control>,
         events: &mut Events,
-    ) -> Result<()> {
-        events.send(Event::Stage(Stage::Connecting)).await;
+    ) -> Result<bool> {
         loop {
-            match tokio::time::timeout(Duration::from_secs(20), self.client.is_authorized()).await {
-                Ok(Ok(authorized)) => {
+            let delay = match connection_attempt(
+                self.client.is_authorized(),
+                configuration,
+                Duration::from_secs(15),
+            )
+            .await
+            {
+                ConnectionAttempt::Authorized(authorized) => {
                     self.ready = authorized;
                     events
                         .send(Event::Stage(if authorized {
@@ -346,13 +491,37 @@ impl Worker {
                         .await;
                     break;
                 }
-                _ => {
+                ConnectionAttempt::Changed(control) => {
+                    self.settings = control.settings;
+                    continue;
+                }
+                ConnectionAttempt::Stopped => return Ok(false),
+                ConnectionAttempt::Failed(error) => {
+                    let Some(delay) = retry_delay(&error) else {
+                        return Err(error.into());
+                    };
                     events
-                        .send(Event::Status(
-                            "Нет соединения с Telegram. Повтор через 5 секунд".into(),
-                        ))
+                        .send(Event::Network {
+                            route: String::new(),
+                            error: Some(format!(
+                                "Соединение с Telegram прервано: {error}. Повтор через {} с",
+                                delay.as_secs()
+                            )),
+                        })
                         .await;
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    delay
+                }
+                ConnectionAttempt::TimedOut => {
+                    events.send(Event::Network { route: String::new(), error: Some("Telegram не ответил за 15 секунд. Проверь прокси или VPN; повтор через 3 с".into()) }).await;
+                    Duration::from_secs(3)
+                }
+            };
+            tokio::select! {
+                // Recreate the transport and re-read Windows proxy settings after a failed attempt.
+                _ = tokio::time::sleep(delay) => return Ok(true),
+                changed = configuration.changed() => {
+                    if changed.is_err() { return Ok(false); }
+                    self.settings = configuration.borrow_and_update().settings;
                 }
             }
         }
@@ -413,8 +582,15 @@ impl Worker {
                 }
             }
             tokio::select! {
+                changed = configuration.changed() => {
+                    if changed.is_err() { return Ok(false); }
+                    self.settings = configuration.borrow_and_update().settings;
+                    if self.ready {
+                        let _ = tokio::time::timeout(Duration::from_secs(10), self.client.invoke(&presence_request(self.settings))).await;
+                    }
+                }
                 command = commands.recv() => {
-                    let Some(command) = command else { return Ok(()); };
+                    let Some(command) = command else { return Ok(false); };
                     let sent = match &command { Command::Send {chat,nonce,..} => Some((*chat,*nonce)), _ => None };
                     let result = tokio::time::timeout(Duration::from_secs(30), self.command(command, events)).await;
                     match result {
@@ -611,12 +787,6 @@ impl Worker {
                     })
                     .await
             }
-            Command::Settings(settings) => {
-                self.settings = settings;
-                if self.ready {
-                    self.client.invoke(&presence_request(settings)).await?;
-                }
-            }
             _ => return Err("Действие недоступно на этом этапе входа".into()),
         }
         Ok(())
@@ -744,6 +914,82 @@ impl Worker {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "Live Telegram network check; always creates an empty unauthenticated profile"]
+    async fn live_system_proxy_connects_and_recovers_from_a_pending_direct_attempt() {
+        async fn wait(backend: &mut Backend, target: Stage) {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    match backend.events.recv().await.expect("network worker stopped") {
+                        Event::Stage(Stage::Ready) => {
+                            panic!("a fresh profile must never be authenticated")
+                        }
+                        Event::Stage(stage) if stage == target => return,
+                        Event::Fatal(error) => panic!("network worker failed: {error}"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("Telegram stage did not arrive within 30 seconds");
+        }
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("target/integration-profiles")
+            .join(format!(
+                "network-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        let _profile = crate::profile::Profile::open(&root).unwrap();
+        let started = std::time::Instant::now();
+        let mut backend =
+            Backend::start(root, Settings::default(), egui::Context::default()).unwrap();
+        wait(&mut backend, Stage::Phone).await;
+        let first = started.elapsed().as_millis();
+        assert!(backend.configure(Settings {
+            connection: crate::network::ConnectionMode::Direct,
+            ..Settings::default()
+        }));
+        wait(&mut backend, Stage::Connecting).await;
+        backend.reconnect();
+        wait(&mut backend, Stage::Connecting).await;
+        assert!(backend.configure(Settings::default()));
+        wait(&mut backend, Stage::Phone).await;
+        println!(
+            "unauthenticated Telegram connection and recovery passed; first response {first} ms, total {} ms",
+            started.elapsed().as_millis()
+        );
+    }
+    #[tokio::test]
+    async fn pending_connection_is_cancelled_by_retry_and_has_a_bounded_wait() {
+        let (sender, mut control) = watch::channel(Control {
+            settings: Settings::default(),
+            generation: 0,
+        });
+        sender.send_modify(|c| c.generation += 1);
+        let pending =
+            std::future::pending::<std::result::Result<bool, grammers_client::InvocationError>>();
+        assert!(
+            matches!(connection_attempt(pending, &mut control, Duration::from_secs(1)).await, ConnectionAttempt::Changed(c) if c.generation == 1)
+        );
+        let pending =
+            std::future::pending::<std::result::Result<bool, grammers_client::InvocationError>>();
+        assert!(matches!(
+            connection_attempt(pending, &mut control, Duration::from_millis(5)).await,
+            ConnectionAttempt::TimedOut
+        ));
+        drop(sender);
+        let pending =
+            std::future::pending::<std::result::Result<bool, grammers_client::InvocationError>>();
+        assert!(matches!(
+            connection_attempt(pending, &mut control, Duration::from_secs(1)).await,
+            ConnectionAttempt::Stopped
+        ));
+    }
     #[test]
     fn transient_network_failures_retry_but_session_and_auth_failures_stop() {
         use grammers_client::{InvocationError, sender::RpcError};

@@ -2,11 +2,13 @@ use grammers_client::tl;
 use grammers_session::types::{PeerKind, PeerRef};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub ghost: bool,
     pub keep_deleted: bool,
     pub keep_edits: bool,
+    #[serde(default)]
+    pub connection: crate::network::ConnectionMode,
 }
 
 impl Default for Settings {
@@ -15,6 +17,7 @@ impl Default for Settings {
             ghost: true,
             keep_deleted: true,
             keep_edits: true,
+            connection: crate::network::ConnectionMode::Automatic,
         }
     }
 }

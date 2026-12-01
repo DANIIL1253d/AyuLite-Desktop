@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod settings;
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -38,7 +39,7 @@ fn main() -> eframe::Result {
             _ => invalid = Some("Неизвестный аргумент запуска".into()),
         }
     }
-    if benchmark.is_some()
+    if (benchmark.is_some() || cfg!(feature = "ui-preview"))
         && (!explicit_profile
             || (profile.exists()
                 && std::fs::read_dir(&profile)
@@ -53,7 +54,15 @@ fn main() -> eframe::Result {
         "AyuLite Rust",
         eframe::NativeOptions {
             viewport: eframe::egui::ViewportBuilder::default()
-                .with_inner_size([1100.0, 760.0])
+                .with_inner_size(
+                    if cfg!(feature = "ui-preview")
+                        && std::env::var_os("AYULITE_PREVIEW_SMALL").is_some()
+                    {
+                        [760.0, 540.0]
+                    } else {
+                        [1100.0, 760.0]
+                    },
+                )
                 .with_min_inner_size([760.0, 540.0])
                 .with_icon(icon),
             renderer: eframe::Renderer::Glow,

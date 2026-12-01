@@ -42,6 +42,9 @@ pub struct ConnectionParams {
     /// a [language pack link](https://core.telegram.org/api/links#language-pack-links).
     pub lang_code: String,
 
+    /// HTTP CONNECT proxy authority in host:port form. No proxy authentication.
+    pub http_proxy: Option<String>,
+
     /// URL of the proxy to use. Requires the `proxy` feature to be enabled.
     ///
     /// The scheme must be `socks5`. Username and password are optional, e.g.:
@@ -150,6 +153,7 @@ impl Default for ConnectionParams {
             system_lang_code,
             lang_code,
             use_ipv6: false,
+            http_proxy: None,
             #[cfg(feature = "proxy")]
             proxy_url: None,
             retry_policy: Box::new(super::AutoSleep::default()),

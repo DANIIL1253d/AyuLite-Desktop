@@ -7,7 +7,7 @@ if (Get-Process -Name memreduct -ErrorAction SilentlyContinue) { throw 'MemReduc
 # Match the C++ measurement's full-file preflight; these are warm-file-cache launches.
 $bytes = [IO.File]::ReadAllBytes($executable)
 $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($executable)
-if ($version.ProductName -cne 'AyuLite Rust' -or $version.FileVersion -cne '0.1.0') { throw 'Unexpected client identity or benchmark version.' }
+if ($version.ProductName -cne 'AyuLite Rust' -or $version.FileVersion -cne '0.1.1') { throw 'Unexpected client identity or benchmark version.' }
 $bytes = $null
 $root = Join-Path $PSScriptRoot ('profiles\rust-' + [guid]::NewGuid().ToString('N'))
 $output = Join-Path $PSScriptRoot 'rust-startup.json'
@@ -52,7 +52,7 @@ for ($trial = 1; $trial -le 3; $trial++) {
         if ($client.ExitCode -ne 0) { throw "Client failed: $($client.ExitCode)" }
         $report = Get-Content -LiteralPath (Join-Path $profile 'benchmark.json') -Raw | ConvertFrom-Json
         if ($report.fatal -or $report.authenticated) { throw 'Unexpected fatal or authenticated benchmark state.' }
-        if ($samples.Count -ne 15 -or $report.first_ui_update_ms -lt 0) { throw 'Incomplete benchmark evidence.' }
+        if ($samples.Count -ne 15 -or $null -eq $report.first_ui_update_ms -or $null -eq $report.telegram_response_ms -or $report.first_ui_update_ms -lt 0) { throw 'Incomplete UI or Telegram connection evidence.' }
         $trials += [pscustomobject]@{Trial=$trial;StartedUtc=$startedUtc;FirstRespondingWindowMs=$clock.ElapsedMilliseconds;PeakWorkingSetBytes=$peakWorkingSet;App=$report;Samples=$samples}
         [pscustomobject]@{Client='AyuLite Rust';ExeSha256=(Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash.ToLowerInvariant();FileVersion=[Diagnostics.FileVersionInfo]::GetVersionInfo($executable).FileVersion;Scenario='fresh unauthenticated profile; warm EXE cache; real Telegram connection; no login or chat workload';Trials=$trials} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $output -Encoding utf8NoBOM
         Write-Output ("Rust trial {0}: responding window {1} ms; Telegram response {2} ms" -f $trial,$clock.ElapsedMilliseconds,$report.telegram_response_ms)

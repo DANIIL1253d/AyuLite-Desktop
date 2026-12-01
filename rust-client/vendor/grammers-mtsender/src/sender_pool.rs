@@ -422,6 +422,9 @@ impl SenderPoolRunner {
 
         #[cfg(feature = "proxy")]
         let addr = || {
+            if let Some(proxy) = self.connection_params.http_proxy.clone() {
+                return ServerAddr::HttpProxy { address, proxy };
+            }
             if let Some(proxy) = self.connection_params.proxy_url.clone() {
                 ServerAddr::Proxied { address, proxy }
             } else {
@@ -429,7 +432,10 @@ impl SenderPoolRunner {
             }
         };
         #[cfg(not(feature = "proxy"))]
-        let addr = || ServerAddr::Tcp { address };
+        let addr = || match self.connection_params.http_proxy.clone() {
+            Some(proxy) => ServerAddr::HttpProxy { address, proxy },
+            None => ServerAddr::Tcp { address },
+        };
 
         let init_connection = tl::functions::InvokeWithLayer {
             layer: tl::LAYER,
