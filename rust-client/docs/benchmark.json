@@ -1,0 +1,323 @@
+{
+  "Client": "AyuLite Rust",
+  "ExeSha256": "3e61d538d4c5420732f792496545134a03448ad109888de53f34f6a7b7d050ca",
+  "FileVersion": "0.1.0",
+  "Scenario": "fresh unauthenticated profile; warm EXE cache; real Telegram connection; no login or chat workload",
+  "Trials": [
+    {
+      "Trial": 1,
+      "StartedUtc": "2026-11-30T02:24:22.6001237Z",
+      "FirstRespondingWindowMs": 3086,
+      "PeakWorkingSetBytes": 64745472,
+      "App": {
+        "authenticated": false,
+        "fatal": false,
+        "first_ui_update_ms": 3010,
+        "telegram_response_ms": 5990,
+        "version": "0.1.0"
+      },
+      "Samples": [
+        {
+          "ElapsedMs": 1,
+          "WorkingSetBytes": 45445120,
+          "PrivateBytes": 73355264,
+          "CpuMs": 203.125
+        },
+        {
+          "ElapsedMs": 1029,
+          "WorkingSetBytes": 61992960,
+          "PrivateBytes": 85327872,
+          "CpuMs": 281.25
+        },
+        {
+          "ElapsedMs": 2037,
+          "WorkingSetBytes": 62038016,
+          "PrivateBytes": 85327872,
+          "CpuMs": 296.875
+        },
+        {
+          "ElapsedMs": 3046,
+          "WorkingSetBytes": 64745472,
+          "PrivateBytes": 87609344,
+          "CpuMs": 312.5
+        },
+        {
+          "ElapsedMs": 4055,
+          "WorkingSetBytes": 64745472,
+          "PrivateBytes": 87609344,
+          "CpuMs": 312.5
+        },
+        {
+          "ElapsedMs": 5063,
+          "WorkingSetBytes": 64745472,
+          "PrivateBytes": 87609344,
+          "CpuMs": 312.5
+        },
+        {
+          "ElapsedMs": 6072,
+          "WorkingSetBytes": 64745472,
+          "PrivateBytes": 87609344,
+          "CpuMs": 312.5
+        },
+        {
+          "ElapsedMs": 7079,
+          "WorkingSetBytes": 64274432,
+          "PrivateBytes": 87138304,
+          "CpuMs": 312.5
+        },
+        {
+          "ElapsedMs": 8085,
+          "WorkingSetBytes": 64274432,
+          "PrivateBytes": 87138304,
+          "CpuMs": 312.5
+        },
+        {
+          "ElapsedMs": 9090,
+          "WorkingSetBytes": 64274432,
+          "PrivateBytes": 87138304,
+          "CpuMs": 312.5
+        },
+        {
+          "ElapsedMs": 10099,
+          "WorkingSetBytes": 64274432,
+          "PrivateBytes": 87138304,
+          "CpuMs": 312.5
+        },
+        {
+          "ElapsedMs": 11108,
+          "WorkingSetBytes": 64274432,
+          "PrivateBytes": 87138304,
+          "CpuMs": 312.5
+        },
+        {
+          "ElapsedMs": 12116,
+          "WorkingSetBytes": 64274432,
+          "PrivateBytes": 87138304,
+          "CpuMs": 312.5
+        },
+        {
+          "ElapsedMs": 13125,
+          "WorkingSetBytes": 64274432,
+          "PrivateBytes": 87138304,
+          "CpuMs": 312.5
+        },
+        {
+          "ElapsedMs": 14132,
+          "WorkingSetBytes": 64274432,
+          "PrivateBytes": 87138304,
+          "CpuMs": 312.5
+        }
+      ]
+    },
+    {
+      "Trial": 2,
+      "StartedUtc": "2026-11-30T02:24:52.9294239Z",
+      "FirstRespondingWindowMs": 265,
+      "PeakWorkingSetBytes": 74924032,
+      "App": {
+        "authenticated": false,
+        "fatal": false,
+        "first_ui_update_ms": 214,
+        "telegram_response_ms": 2785,
+        "version": "0.1.0"
+      },
+      "Samples": [
+        {
+          "ElapsedMs": 0,
+          "WorkingSetBytes": 52264960,
+          "PrivateBytes": 82620416,
+          "CpuMs": 265.625
+        },
+        {
+          "ElapsedMs": 998,
+          "WorkingSetBytes": 72151040,
+          "PrivateBytes": 97746944,
+          "CpuMs": 375.0
+        },
+        {
+          "ElapsedMs": 2006,
+          "WorkingSetBytes": 72212480,
+          "PrivateBytes": 97767424,
+          "CpuMs": 390.625
+        },
+        {
+          "ElapsedMs": 3012,
+          "WorkingSetBytes": 74924032,
+          "PrivateBytes": 100036608,
+          "CpuMs": 390.625
+        },
+        {
+          "ElapsedMs": 4020,
+          "WorkingSetBytes": 74924032,
+          "PrivateBytes": 100036608,
+          "CpuMs": 390.625
+        },
+        {
+          "ElapsedMs": 5026,
+          "WorkingSetBytes": 74924032,
+          "PrivateBytes": 100036608,
+          "CpuMs": 390.625
+        },
+        {
+          "ElapsedMs": 6032,
+          "WorkingSetBytes": 74924032,
+          "PrivateBytes": 100036608,
+          "CpuMs": 390.625
+        },
+        {
+          "ElapsedMs": 7038,
+          "WorkingSetBytes": 74452992,
+          "PrivateBytes": 99565568,
+          "CpuMs": 390.625
+        },
+        {
+          "ElapsedMs": 8046,
+          "WorkingSetBytes": 74452992,
+          "PrivateBytes": 99565568,
+          "CpuMs": 390.625
+        },
+        {
+          "ElapsedMs": 9051,
+          "WorkingSetBytes": 74452992,
+          "PrivateBytes": 99565568,
+          "CpuMs": 390.625
+        },
+        {
+          "ElapsedMs": 10060,
+          "WorkingSetBytes": 74452992,
+          "PrivateBytes": 99565568,
+          "CpuMs": 390.625
+        },
+        {
+          "ElapsedMs": 11067,
+          "WorkingSetBytes": 74452992,
+          "PrivateBytes": 99565568,
+          "CpuMs": 390.625
+        },
+        {
+          "ElapsedMs": 12074,
+          "WorkingSetBytes": 74452992,
+          "PrivateBytes": 99565568,
+          "CpuMs": 390.625
+        },
+        {
+          "ElapsedMs": 13081,
+          "WorkingSetBytes": 74452992,
+          "PrivateBytes": 99565568,
+          "CpuMs": 390.625
+        },
+        {
+          "ElapsedMs": 14088,
+          "WorkingSetBytes": 74452992,
+          "PrivateBytes": 99565568,
+          "CpuMs": 390.625
+        }
+      ]
+    },
+    {
+      "Trial": 3,
+      "StartedUtc": "2026-11-30T02:25:23.1810392Z",
+      "FirstRespondingWindowMs": 2854,
+      "PeakWorkingSetBytes": 63963136,
+      "App": {
+        "authenticated": false,
+        "fatal": false,
+        "first_ui_update_ms": 2803,
+        "telegram_response_ms": 5147,
+        "version": "0.1.0"
+      },
+      "Samples": [
+        {
+          "ElapsedMs": 0,
+          "WorkingSetBytes": 42364928,
+          "PrivateBytes": 70402048,
+          "CpuMs": 203.125
+        },
+        {
+          "ElapsedMs": 1002,
+          "WorkingSetBytes": 61300736,
+          "PrivateBytes": 84684800,
+          "CpuMs": 234.375
+        },
+        {
+          "ElapsedMs": 2009,
+          "WorkingSetBytes": 61411328,
+          "PrivateBytes": 84684800,
+          "CpuMs": 250.0
+        },
+        {
+          "ElapsedMs": 3017,
+          "WorkingSetBytes": 63963136,
+          "PrivateBytes": 86953984,
+          "CpuMs": 250.0
+        },
+        {
+          "ElapsedMs": 4022,
+          "WorkingSetBytes": 63963136,
+          "PrivateBytes": 86953984,
+          "CpuMs": 250.0
+        },
+        {
+          "ElapsedMs": 5027,
+          "WorkingSetBytes": 63963136,
+          "PrivateBytes": 86953984,
+          "CpuMs": 250.0
+        },
+        {
+          "ElapsedMs": 6036,
+          "WorkingSetBytes": 63963136,
+          "PrivateBytes": 86953984,
+          "CpuMs": 250.0
+        },
+        {
+          "ElapsedMs": 7043,
+          "WorkingSetBytes": 63492096,
+          "PrivateBytes": 86482944,
+          "CpuMs": 250.0
+        },
+        {
+          "ElapsedMs": 8050,
+          "WorkingSetBytes": 63492096,
+          "PrivateBytes": 86482944,
+          "CpuMs": 250.0
+        },
+        {
+          "ElapsedMs": 9056,
+          "WorkingSetBytes": 63492096,
+          "PrivateBytes": 86482944,
+          "CpuMs": 250.0
+        },
+        {
+          "ElapsedMs": 10064,
+          "WorkingSetBytes": 63492096,
+          "PrivateBytes": 86482944,
+          "CpuMs": 250.0
+        },
+        {
+          "ElapsedMs": 11073,
+          "WorkingSetBytes": 63492096,
+          "PrivateBytes": 86482944,
+          "CpuMs": 250.0
+        },
+        {
+          "ElapsedMs": 12081,
+          "WorkingSetBytes": 63492096,
+          "PrivateBytes": 86482944,
+          "CpuMs": 250.0
+        },
+        {
+          "ElapsedMs": 13088,
+          "WorkingSetBytes": 63492096,
+          "PrivateBytes": 86482944,
+          "CpuMs": 250.0
+        },
+        {
+          "ElapsedMs": 14097,
+          "WorkingSetBytes": 63492096,
+          "PrivateBytes": 86482944,
+          "CpuMs": 250.0
+        }
+      ]
+    }
+  ]
+}

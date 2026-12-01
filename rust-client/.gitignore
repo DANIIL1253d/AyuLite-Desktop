@@ -1,0 +1,10 @@
+/target/
+/profile/
+*.session
+*.session.*
+*.sqlite
+*.sqlite-*
+*.log
+**/profiles/
+/scripts/rust-startup.json
+/scripts/dependency-tree.txt
