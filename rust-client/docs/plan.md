@@ -1,6 +1,6 @@
 # AyuLite Rust Implementation Plan
 
-> Implement inline with superpowers:executing-plans; preserve a ledger in ../RUST-STATE.md.
+> First-stage implementation checklist. Runtime acceptance is tracked in features.md.
 
 **Goal:** Build a Windows Rust Telegram client with real authentication and text chats,
 local deletion/edit retention, and an honest startup/memory measurement.
