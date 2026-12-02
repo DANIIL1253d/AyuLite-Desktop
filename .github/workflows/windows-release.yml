@@ -1,0 +1,83 @@
+name: Windows preview release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - rust-client/Cargo.toml
+      - .github/workflows/windows-release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: rust-client
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup override set 1.99.1
+      - name: Check
+        run: |
+          cargo fmt --all --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --all-features
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test-package-release.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build and package
+        run: |
+          cargo build --locked --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/package-release.py --out target/distribution
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $checks = Get-Content target/distribution/package-checks.json -Raw | ConvertFrom-Json
+          $exe = Get-Item target/release/ayulite-rust.exe
+          if ($exe.VersionInfo.FileVersion -ne $checks.version -or $exe.VersionInfo.ProductName -ne 'AyuLite Rust') { throw 'EXE version mismatch' }
+          if ($checks.source_commit -ne $env:GITHUB_SHA) { throw 'Source commit mismatch' }
+      - name: Publish verified preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $out = 'target/distribution'
+          $checks = Get-Content "$out/package-checks.json" -Raw | ConvertFrom-Json
+          if ($checks.version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version' }
+          $tag = "v$($checks.version)"
+          $assets = @("$out/AyuLiteRust.exe", "$out/AyuLite-$($checks.version)-Windows-x64.zip", "$out/AyuLite-$($checks.version)-source.zip", "$out/SHA256SUMS.txt", "$out/package-checks.json")
+          gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'Tag already exists; refusing to publish different source' }
+          gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --draft --prerelease --title "AyuLite $($checks.version) Preview" --notes-file "docs/changes-$($checks.version).md"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --dir target/release-download-check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($file in $checks.files.PSObject.Properties) {
+            $actual = (Get-FileHash -LiteralPath "target/release-download-check/$($file.Name)" -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $file.Value.sha256) { throw "Uploaded file mismatch: $($file.Name)" }
+          }
+          foreach ($name in @('SHA256SUMS.txt', 'package-checks.json')) {
+            if ((Get-FileHash "$out/$name").Hash -ne (Get-FileHash "target/release-download-check/$name").Hash) { throw "Uploaded metadata mismatch: $name" }
+          }
+          $tagCommit = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha'
+          if ($LASTEXITCODE -or $tagCommit -ne $env:GITHUB_SHA) { throw 'Release tag points to different source' }
+          gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --prerelease
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

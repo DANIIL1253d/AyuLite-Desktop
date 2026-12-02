@@ -7,7 +7,7 @@ if (Get-Process -Name memreduct -ErrorAction SilentlyContinue) { throw 'MemReduc
 # Match the C++ measurement's full-file preflight; these are warm-file-cache launches.
 $bytes = [IO.File]::ReadAllBytes($executable)
 $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($executable)
-if ($version.ProductName -cne 'AyuLite Rust' -or $version.FileVersion -cne '0.1.3') { throw 'Unexpected client identity or benchmark version.' }
+if ($version.ProductName -cne 'AyuLite Rust' -or $version.FileVersion -cne '0.1.4') { throw 'Unexpected client identity or benchmark version.' }
 $bytes = $null
 $root = Join-Path $PSScriptRoot ('profiles\rust-' + [guid]::NewGuid().ToString('N'))
 $output = Join-Path $PSScriptRoot 'rust-startup.json'

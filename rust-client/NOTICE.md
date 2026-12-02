@@ -47,3 +47,5 @@ Bundled `assets/themes/night.tdesktop-theme` comes from the same AyuGram revisio
 `assets/themes/default.tdesktop-palette` is the unmodified Desktop App Toolkit
 `Telegram/lib_ui/ui/colors.palette` at that revision. Its original notice and
 legal reference are retained. Upstream: https://github.com/desktop-app/lib_ui
+
+Full upstream license texts used by the Windows release packager are retained in scripts/licenses. They supplement published crates that omit standalone license files.

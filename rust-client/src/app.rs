@@ -711,6 +711,7 @@ impl App {
                                 ui.add_sized(
                                     [search_width, 35.0],
                                     egui::TextEdit::singleline(&mut self.search)
+                                        .id(egui::Id::new("dialog-search"))
                                         .hint_text(if self.scope == Scope::Archive {
                                             "Поиск в архиве"
                                         } else {
@@ -720,7 +721,7 @@ impl App {
                                         .margin(egui::Margin::symmetric(14, 7))
                                         .background_color(c.search),
                                 )
-                                .on_hover_text("Поиск по загруженным чатам");
+                                .on_hover_text("Поиск по загруженным чатам · Ctrl+K");
                             });
                             if let Some(own) = &own {
                                 let response = ui
@@ -1222,7 +1223,19 @@ impl App {
                                                 ui.set_max_width(max_width - 22.0);
                                                 ui.add(
                                                     egui::Label::new(job).wrap().selectable(true),
-                                                );
+                                                )
+                                                .context_menu(|ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !message.text.is_empty(),
+                                                            egui::Button::new("Копировать"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        ui.ctx().copy_text(message.text.clone());
+                                                        ui.close();
+                                                    }
+                                                });
                                                 if message.deleted {
                                                     ui.label(
                                                         RichText::new(
@@ -1905,6 +1918,30 @@ impl App {
         if let Some(error) = self.fatal.as_ref() {
             egui::CentralPanel::default().show(context,|ui| { ui.heading("Не удалось открыть клиент"); ui.label(error); ui.label("Данные профиля сохранены. Закрой окно и проверь доступ к отдельной папке AyuLite Rust."); });
         } else if self.stage == Stage::Ready {
+            if !self.settings_open
+                && !self.folders_open
+                && self.folder_editor.is_none()
+                && self.versions.is_none()
+                && !(self.info_open && context.content_rect().width() < 1000.0)
+                && !egui::Popup::is_any_open(context)
+            {
+                let search = egui::Id::new("dialog-search");
+                if context.input_mut(|i| {
+                    i.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::CTRL,
+                        egui::Key::K,
+                    ))
+                }) {
+                    context.memory_mut(|m| m.request_focus(search));
+                }
+                if context.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    if !self.search.is_empty() {
+                        self.search.clear();
+                    } else {
+                        self.info_open = false;
+                    }
+                }
+            }
             self.sidebar(context);
             self.chat(context);
         } else {
@@ -2047,6 +2084,212 @@ fn merge_dialogs(dialogs: &mut Vec<Dialog>, items: Vec<Dialog>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ready_fixture(ctx: &egui::Context) -> App {
+        let mut app = App::new(
+            ctx,
+            PathBuf::new(),
+            Instant::now(),
+            None,
+            Some("fixture".into()),
+        );
+        app.fatal = None;
+        app.stage = Stage::Ready;
+        app.settings_open = false;
+        app.dialogs_done = [true, true];
+        app.drafts.entry(1).or_default().text = "Unsent fixture".into();
+        app
+    }
+
+    fn gui_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 760.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.render(ctx),
+        )
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn search_shortcuts_preserve_drafts_and_respect_modals() {
+        let ctx = egui::Context::default();
+        let mut app = ready_fixture(&ctx);
+        for _ in 0..3 {
+            let _ = gui_frame(&mut app, &ctx, vec![]);
+        }
+        let _ = gui_frame(&mut app, &ctx, key(egui::Key::K, egui::Modifiers::CTRL));
+        assert!(
+            ctx.memory(|m| m.has_focus(egui::Id::new("dialog-search"))),
+            "focus={:?}, popup={}",
+            ctx.memory(|m| m.focused()),
+            egui::Popup::is_any_open(&ctx)
+        );
+        app.search = "Search fixture".into();
+        let _ = gui_frame(
+            &mut app,
+            &ctx,
+            key(egui::Key::Escape, egui::Modifiers::NONE),
+        );
+        assert!(app.search.is_empty());
+        app.info_open = true;
+        let _ = gui_frame(
+            &mut app,
+            &ctx,
+            key(egui::Key::Escape, egui::Modifiers::NONE),
+        );
+        assert!(!app.info_open);
+        app.settings_open = true;
+        app.search = "Keep while modal".into();
+        let _ = gui_frame(
+            &mut app,
+            &ctx,
+            key(egui::Key::Escape, egui::Modifiers::NONE),
+        );
+        assert_eq!(app.search, "Keep while modal");
+        assert_eq!(app.drafts[&1].text, "Unsent fixture");
+    }
+
+    fn text_position(output: &egui::FullOutput, value: &str) -> Option<egui::Pos2> {
+        output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with(value) => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    }
+
+    fn mouse_click(
+        app: &mut App,
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+    ) -> egui::FullOutput {
+        let mut output = None;
+        for pressed in [true, false] {
+            output = Some(gui_frame(
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ));
+        }
+        output.unwrap()
+    }
+
+    #[test]
+    fn narrow_contact_modal_blocks_background_search_shortcuts() {
+        let ctx = egui::Context::default();
+        let mut app = ready_fixture(&ctx);
+        app.dialogs.push(Dialog {
+            id: 1,
+            name: "Fixture".into(),
+            ..Default::default()
+        });
+        app.selected = Some(1);
+        app.info_open = true;
+        app.search = "Keep while info is open".into();
+        let inputs = [
+            vec![],
+            vec![],
+            key(egui::Key::K, egui::Modifiers::CTRL),
+            key(egui::Key::Escape, egui::Modifiers::NONE),
+        ];
+        for (index, events) in inputs.into_iter().enumerate() {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(760.0, 540.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.render(ctx),
+            );
+            if index == 2 {
+                assert!(!ctx.memory(|m| m.has_focus(egui::Id::new("dialog-search"))));
+            }
+        }
+        assert_eq!(app.search, "Keep while info is open");
+        assert!(!app.info_open);
+        assert_eq!(app.drafts[&1].text, "Unsent fixture");
+    }
+
+    #[test]
+    fn message_menu_copies_only_the_exact_body() {
+        let ctx = egui::Context::default();
+        let mut app = ready_fixture(&ctx);
+        app.appearance.motion = ayulite_rust::theme::Motion::Off;
+        app.selected = Some(1);
+        app.messages.0.push(ayulite_rust::model::Message {
+            chat_id: 1,
+            channel_id: None,
+            id: 1,
+            timestamp: 100,
+            revision: 100,
+            sequence: 0,
+            outgoing: true,
+            text: "Copy fixture\nSecond line".into(),
+            deleted: false,
+            edits: 0,
+        });
+        let mut output = gui_frame(&mut app, &ctx, vec![]);
+        for _ in 0..3 {
+            output = gui_frame(&mut app, &ctx, vec![]);
+        }
+        let pos = text_position(&output, "Copy fixture").expect("Message rendered");
+        let output = mouse_click(&mut app, &ctx, pos, egui::PointerButton::Secondary);
+        let output = if text_position(&output, "Копировать").is_some() {
+            output
+        } else {
+            gui_frame(&mut app, &ctx, vec![])
+        };
+        let pos = text_position(&output, "Копировать").unwrap_or_else(|| {
+            panic!(
+                "Message menu: popup={}, labels={:?}",
+                egui::Popup::is_any_open(&ctx),
+                output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| if let egui::Shape::Text(t) = &s.shape {
+                        Some(t.galley.text())
+                    } else {
+                        None
+                    })
+                    .collect::<Vec<_>>()
+            )
+        });
+        let output = mouse_click(&mut app, &ctx, pos, egui::PointerButton::Primary);
+        assert!(output.platform_output.commands.iter().any(|c| matches!(c,
+            egui::OutputCommand::CopyText(text) if text == "Copy fixture\nSecond line")));
+        assert_eq!(app.drafts[&1].text, "Unsent fixture");
+        assert_eq!(app.busy, 0);
+    }
 
     #[test]
     fn own_avatar_cannot_expand_or_clip_the_chat_list_header() {

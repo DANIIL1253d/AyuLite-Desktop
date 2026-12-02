@@ -8,3 +8,4 @@
 **/profiles/
 /scripts/rust-startup.json
 /scripts/dependency-tree.txt
+**/__pycache__/
