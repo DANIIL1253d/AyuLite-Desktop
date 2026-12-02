@@ -60,10 +60,82 @@ pub struct LoginToken {
     pub(crate) phone_code_hash: String,
 }
 
+/// A pending QR login or a fully initialized user authorization.
+#[allow(clippy::large_enum_variant)]
+pub enum QrLogin {
+    Pending(QrToken),
+    Authorized(User),
+}
+
+/// Short-lived QR credentials. These are deliberately neither `Debug` nor `Clone`.
+pub struct QrToken {
+    expires: i32,
+    token: Vec<u8>,
+}
+
+impl QrToken {
+    pub fn expires(&self) -> i32 {
+        self.expires
+    }
+
+    pub fn token(&self) -> &[u8] {
+        &self.token
+    }
+}
+
+#[allow(unsafe_code)]
+fn clear_qr_token(token: &mut [u8]) {
+    for byte in token {
+        // SAFETY: every byte is a valid, exclusively borrowed allocation slot.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+impl Drop for QrToken {
+    fn drop(&mut self) {
+        clear_qr_token(&mut self.token);
+    }
+}
+
+struct QrImport(tl::functions::auth::ImportLoginToken);
+
+impl Drop for QrImport {
+    fn drop(&mut self) {
+        clear_qr_token(&mut self.0.token);
+    }
+}
+
+fn qr_migration_target(current: i32, target: i32, migrated: bool) -> Result<i32, InvocationError> {
+    if target <= 0 || target == current || migrated {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid QR login migration",
+        )
+        .into())
+    } else {
+        Ok(target)
+    }
+}
+
 /// Password token needed to complete a 2FA login.
 #[derive(Debug)]
 pub struct PasswordToken {
     pub(crate) password: Box<tl::types::account::Password>,
+}
+
+#[cfg(test)]
+mod qr_auth_tests {
+    use super::*;
+
+    #[test]
+    fn migration_rejects_invalid_dc_and_cycles() {
+        assert!(qr_migration_target(2, 0, false).is_err());
+        assert!(qr_migration_target(2, -1, false).is_err());
+        assert!(qr_migration_target(2, 2, false).is_err());
+        assert!(qr_migration_target(2, 5, true).is_err());
+        assert_eq!(qr_migration_target(2, 5, false).unwrap(), 5);
+    }
 }
 
 impl PasswordToken {
@@ -107,6 +179,76 @@ impl Client {
             Ok(_) => Ok(true),
             Err(InvocationError::Rpc(e)) if e.code == 401 => Ok(false),
             Err(err) => Err(err),
+        }
+    }
+
+    /// Generates or confirms a QR login, following a server-directed DC migration.
+    ///
+    /// Encode a pending token as a base64url `tg://login?token=...` QR code. Call
+    /// again after `updateLoginToken` or when refreshing the expired QR code.
+    /// `SESSION_PASSWORD_NEEDED` becomes [`SignInError::PasswordRequired`], whose
+    /// token can be passed to [`Client::check_password`] as for phone login.
+    pub async fn export_login_token(&self, api_hash: &str) -> Result<QrLogin, SignInError> {
+        let mut response = self
+            .invoke(&tl::functions::auth::ExportLoginToken {
+                api_id: self.0.api_id,
+                api_hash: api_hash.to_string(),
+                except_ids: Vec::new(),
+            })
+            .await;
+        let mut migrated = false;
+
+        loop {
+            let response_value = match response {
+                Ok(value) => value,
+                Err(error) if error.is("SESSION_PASSWORD_NEEDED") => {
+                    return Err(match self.get_password_information().await {
+                        Ok(token) => SignInError::PasswordRequired(token),
+                        Err(error) => SignInError::Other(error),
+                    });
+                }
+                Err(error) => return Err(SignInError::Other(error)),
+            };
+            match response_value {
+                tl::enums::auth::LoginToken::Token(token) => {
+                    return Ok(QrLogin::Pending(QrToken {
+                        expires: token.expires,
+                        token: token.token,
+                    }));
+                }
+                tl::enums::auth::LoginToken::MigrateTo(token) => {
+                    let import =
+                        QrImport(tl::functions::auth::ImportLoginToken { token: token.token });
+                    let old_dc = self
+                        .0
+                        .session
+                        .home_dc_id()
+                        .map_err(|e| SignInError::Other(e.into()))?;
+                    let target = qr_migration_target(old_dc, token.dc_id, migrated)
+                        .map_err(SignInError::Other)?;
+                    // Password checks and complete_login must use the imported authorization's DC.
+                    self.0
+                        .session
+                        .set_home_dc_id(target)
+                        .await
+                        .map_err(|e| SignInError::Other(e.into()))?;
+                    self.0.handle.disconnect_from_dc(old_dc);
+                    migrated = true;
+                    response = self.invoke_in_dc(target, &import.0).await;
+                }
+                tl::enums::auth::LoginToken::Success(token) => {
+                    return match token.authorization {
+                        tl::enums::auth::Authorization::Authorization(auth) => self
+                            .complete_login(auth)
+                            .await
+                            .map(QrLogin::Authorized)
+                            .map_err(SignInError::Other),
+                        tl::enums::auth::Authorization::SignUpRequired(_) => {
+                            Err(SignInError::SignUpRequired)
+                        }
+                    };
+                }
+            }
         }
     }
 

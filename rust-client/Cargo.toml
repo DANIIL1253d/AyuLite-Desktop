@@ -1,6 +1,6 @@
 [package]
 name = "ayulite-rust"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "A native Rust Telegram desktop client"
@@ -13,6 +13,8 @@ rusqlite = { version = "=0.38.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zeroize = "1"
+base64 = "=0.23.1"
+qrcodegen = "=1.8.0"
 eframe = { version = "=0.33.3", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
 
 grammers-client = { version = "=0.12.0", default-features = false }
@@ -23,7 +25,7 @@ tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync", 
 winresource = "=0.1.34"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_Networking_WinHttp"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_Networking_WinHttp", "Win32_System_Time"] }
 
 [profile.release]
 opt-level = 3

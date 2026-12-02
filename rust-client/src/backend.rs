@@ -1,14 +1,16 @@
 use crate::{
     archive::{Archive, Result},
+    folders::{self, ChatFolder, NotifyDefaults},
     model::{MESSAGE_WINDOW, Message, older_cursor},
     network::connection_proxy,
     policy::{ReadRequest, Settings, presence_request, read_request},
+    qr::LoginQr,
     session::ProtectedSession,
 };
 use eframe::egui;
 use grammers_client::{
     Client, SenderPool, SignInError,
-    client::{DialogIter, LoginToken, PasswordToken, UpdateStream},
+    client::{DialogIter, LoginToken, PasswordToken, QrLogin, UpdateStream},
     message::Message as TelegramMessage,
     sender::{ConnectionParams, UpdatesConfiguration},
     update::Update,
@@ -18,7 +20,13 @@ use grammers_session::{
     Session,
     types::{UpdateState, UpdatesState},
 };
-use std::{collections::HashMap, path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
@@ -92,15 +100,22 @@ pub enum Stage {
     Ready,
 }
 
-pub struct Dialog {
-    pub id: i64,
-    pub name: String,
-}
+pub use crate::folders::Dialog;
 
 pub enum Command {
     Phone(Zeroizing<String>),
     Code(Zeroizing<String>),
     Password(Zeroizing<String>),
+    Qr {
+        generation: u64,
+    },
+    Archive {
+        chat: i64,
+        archived: bool,
+    },
+    SaveFolder(Box<ChatFolder>),
+    DeleteFolder(i32),
+    RefreshFolders,
     Dialogs,
     Open {
         chat: i64,
@@ -124,7 +139,22 @@ pub enum Event {
     Finished,
     Dialogs {
         items: Vec<Dialog>,
+        archived: bool,
         done: bool,
+    },
+    DialogMetadata(Vec<Dialog>),
+    Folders(Vec<ChatFolder>),
+    FolderSaved(Box<ChatFolder>),
+    FolderDeleted(i32),
+    Qr(LoginQr),
+    QrPassword {
+        generation: u64,
+    },
+    QrCheck {
+        generation: u64,
+    },
+    QrError {
+        generation: u64,
     },
     History {
         chat: i64,
@@ -328,16 +358,27 @@ async fn run_connection(
     );
     let mut pool = tokio::spawn(runner.run());
     let client = Client::new(handle.clone());
+    let (forward, updates_receiver) = mpsc::channel(32);
+    let (login_signal, mut login_notifications) = watch::channel(0u64);
+    let login_bridge = tokio::spawn(login_update_bridge(updates, forward, login_signal));
     let mut worker = Worker {
         session: Arc::clone(&session),
         client: client.clone(),
         archive,
         settings: control.settings,
         peers: HashMap::new(),
-        dialogs: None,
+        dialogs: [None, None],
+        dialog_cache: HashMap::new(),
+        dialogs_done: [false, false],
+        notify_defaults: NotifyDefaults::default(),
+        folders_dirty: false,
+        metadata_dirty: false,
+        dirty_peers: HashSet::new(),
+        self_id: 0,
         view: None,
         login: None,
         password: None,
+        qr_generation: None,
         ready: false,
         bootstrap: false,
         last_acked: None,
@@ -348,12 +389,14 @@ async fn run_connection(
         biased;
         _ = shutdown.changed() => Ok(false),
         _ = wait_for_reconnect(&mut reconnect, control) => Ok(true),
-        result = worker.run(Arc::clone(&session), updates, commands, &mut pump, configuration, events) => result,
+        result = worker.run(updates_receiver, commands, &mut pump, configuration, &mut login_notifications, events) => result,
     };
     if let Some(pump) = pump {
         pump.abort();
         let _ = pump.await;
     }
+    login_bridge.abort();
+    let _ = login_bridge.await;
     worker.archive.rollback_batch()?;
     if worker.ready {
         let _ = tokio::time::timeout(
@@ -388,6 +431,33 @@ async fn restore_checkpoint(archive: &Archive, session: &ProtectedSession) -> Re
         .set_update_state(UpdateState::All(archive.checkpoint()?.unwrap_or_default()))
         .await?;
     Ok(())
+}
+
+async fn login_update_bridge(
+    mut source: mpsc::Receiver<grammers_session::updates::UpdatesLike>,
+    sink: mpsc::Sender<grammers_session::updates::UpdatesLike>,
+    signal: watch::Sender<u64>,
+) {
+    use grammers_client::tl::enums::{Update, Updates};
+    use grammers_session::updates::UpdatesLike;
+    while let Some(update) = source.recv().await {
+        let login = match &update {
+            UpdatesLike::Updates(Updates::UpdateShort(u)) => matches!(u.update, Update::LoginToken),
+            UpdatesLike::Updates(Updates::Updates(u)) => {
+                u.updates.iter().any(|u| matches!(u, Update::LoginToken))
+            }
+            UpdatesLike::Updates(Updates::Combined(u)) => {
+                u.updates.iter().any(|u| matches!(u, Update::LoginToken))
+            }
+            _ => false,
+        };
+        if login {
+            signal.send_modify(|value| *value = value.wrapping_add(1));
+        }
+        if sink.send(update).await.is_err() {
+            return;
+        }
+    }
 }
 
 struct Batch {
@@ -453,10 +523,18 @@ struct Worker {
     archive: Archive,
     settings: Settings,
     peers: HashMap<i64, PeerRef>,
-    dialogs: Option<DialogIter>,
+    dialogs: [Option<DialogIter>; 2],
+    dialog_cache: HashMap<i64, Dialog>,
+    dialogs_done: [bool; 2],
+    notify_defaults: NotifyDefaults,
+    folders_dirty: bool,
+    metadata_dirty: bool,
+    dirty_peers: HashSet<i64>,
+    self_id: i64,
     view: Option<View>,
     login: Option<LoginToken>,
     password: Option<PasswordToken>,
+    qr_generation: Option<u64>,
     ready: bool,
     bootstrap: bool,
     last_acked: Option<(i64, u64)>,
@@ -465,13 +543,14 @@ struct Worker {
 impl Worker {
     async fn run(
         &mut self,
-        session: Arc<ProtectedSession>,
         updates: tokio::sync::mpsc::Receiver<grammers_session::updates::UpdatesLike>,
         commands: &mut mpsc::Receiver<Command>,
         pump: &mut Option<tokio::task::JoinHandle<()>>,
         configuration: &mut watch::Receiver<Control>,
+        login_notifications: &mut watch::Receiver<u64>,
         events: &mut Events,
     ) -> Result<bool> {
+        let session = Arc::clone(&self.session);
         loop {
             let delay = match connection_attempt(
                 self.client.is_authorized(),
@@ -531,6 +610,9 @@ impl Worker {
         let mut updates = Some(updates);
         let mut sync = tokio::time::interval(Duration::from_secs(5));
         let mut presence = tokio::time::interval(Duration::from_secs(60));
+        let mut metadata = tokio::time::interval(Duration::from_secs(3));
+        metadata.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut next_snapshot = tokio::time::Instant::now() + Duration::from_secs(120);
         let (sender, mut batches) = mpsc::channel(1);
         loop {
             if self.ready && pump.is_none() {
@@ -568,6 +650,16 @@ impl Worker {
             }
             if self.bootstrap {
                 self.bootstrap = false;
+                let _ = tokio::time::timeout(Duration::from_secs(15), self.refresh_folders(events))
+                    .await;
+                self.notify_defaults = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    folders::fetch_notify_defaults(&self.client),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
                 match tokio::time::timeout(Duration::from_secs(20), self.dialog_page(events)).await
                 {
                     Ok(Ok(())) => {}
@@ -589,15 +681,22 @@ impl Worker {
                         let _ = tokio::time::timeout(Duration::from_secs(10), self.client.invoke(&presence_request(self.settings))).await;
                     }
                 }
+                changed = login_notifications.changed(), if !self.ready => {
+                    if changed.is_err() { return Ok(false); }
+                    if let Some(generation) = self.qr_generation { events.send(Event::QrCheck {generation}).await; }
+                }
                 command = commands.recv() => {
                     let Some(command) = command else { return Ok(false); };
+                    let qr = match &command { Command::Qr { generation } => Some(*generation), _ => None };
                     let sent = match &command { Command::Send {chat,nonce,..} => Some((*chat,*nonce)), _ => None };
                     let result = tokio::time::timeout(Duration::from_secs(30), self.command(command, events)).await;
-                    match result {
+                    if let Some(generation) = qr.filter(|_| !matches!(&result, Ok(Ok(())))) {
+                        events.send(Event::QrError { generation }).await;
+                    } else { match result {
                         Ok(Err(error)) => events.send(Event::Status(format!("Не удалось выполнить действие: {error}"))).await,
                         Err(_) => events.send(Event::Status(if sent.is_some() { "Ответ на отправку не получен. Проверь диалог перед повторной отправкой" } else { "Telegram не ответил вовремя. Действие можно повторить" }.into())).await,
                         _ => {}
-                    }
+                    }}
                     if let Some((chat,nonce)) = sent && self.last_acked != Some((chat,nonce)) { events.send(Event::Sent {chat,nonce,success:false}).await; }
                     events.send(Event::Finished).await;
                 }
@@ -614,6 +713,18 @@ impl Worker {
                     let _ = batch.ack.send(());
                     if refresh { self.history(events).await?; }
                 }
+                _ = metadata.tick(), if self.ready => {
+                    if tokio::time::Instant::now() >= next_snapshot {
+                        self.metadata_dirty = true; self.folders_dirty = true;
+                        next_snapshot = tokio::time::Instant::now() + Duration::from_secs(120);
+                    }
+                    if self.folders_dirty && !matches!(tokio::time::timeout(Duration::from_secs(10), self.refresh_folders(events)).await, Ok(Ok(()))) {
+                        events.send(Event::Status("Не удалось обновить папки. Повторим автоматически".into())).await;
+                    }
+                    if (self.metadata_dirty || !self.dirty_peers.is_empty()) && !matches!(tokio::time::timeout(Duration::from_secs(15), self.refresh_metadata(events)).await, Ok(Ok(()))) {
+                        events.send(Event::Status("Не удалось обновить состояние чатов. Повторим автоматически".into())).await;
+                    }
+                }
                 _ = sync.tick() => {
                     session.flush()?;
                 }
@@ -629,52 +740,141 @@ impl Worker {
 
     async fn prepare(&mut self, events: &mut Events) -> Result<()> {
         self.ready = true;
-        self.dialogs = Some(self.client.iter_dialogs());
+        self.qr_generation = None;
+        self.dialogs = [
+            Some(self.client.iter_dialogs().folder_id(0)),
+            Some(self.client.iter_dialogs().folder_id(1)),
+        ];
+        self.dialogs_done = [false, false];
+        self.folders_dirty = true;
         self.bootstrap = true;
         events.send(Event::Stage(Stage::Ready)).await;
         Ok(())
     }
 
-    async fn dialog_page(&mut self, events: &mut Events) -> Result<()> {
-        let Some(iter) = self.dialogs.as_mut() else {
-            return Ok(());
-        };
-        let mut items = Vec::new();
-        let mut done = false;
-        for _ in 0..50 {
-            if self.peers.len() >= 2000 {
-                done = true;
-                break;
+    async fn refresh_folders(&mut self, events: &mut Events) -> Result<()> {
+        if self.self_id == 0 {
+            self.self_id = self
+                .client
+                .get_me()
+                .await?
+                .id()
+                .bot_api_dialog_id()
+                .ok_or("Unsupported account")?;
+        }
+        let folders = folders::fetch_folders(&self.client, self.self_id).await?;
+        events.send(Event::Folders(folders)).await;
+        self.folders_dirty = false;
+        Ok(())
+    }
+
+    async fn refresh_metadata(&mut self, events: &mut Events) -> Result<()> {
+        let all = self.metadata_dirty;
+
+        if all {
+            self.notify_defaults = folders::fetch_notify_defaults(&self.client).await?;
+            for index in 0..2 {
+                let pins = folders::fetch_pin_order(&self.client, index).await?;
+                for (order, id) in pins.into_iter().enumerate() {
+                    if let Some(dialog) = self.dialog_cache.get_mut(&id) {
+                        dialog.pin_order = order;
+                    }
+                }
             }
-            let Some(dialog) = iter.next().await? else {
-                done = true;
-                break;
-            };
-            let Some(id) = dialog.peer_id().bot_api_dialog_id() else {
+        }
+        let items: Vec<_> = self
+            .dialog_cache
+            .values()
+            .filter(|d| all || self.dirty_peers.contains(&d.id))
+            .filter_map(|d| self.peers.get(&d.id).map(|p| (*p, d.clone())))
+            .collect();
+        for chunk in items.chunks(100) {
+            let refreshed =
+                folders::refresh_dialogs(&self.client, chunk, unix_now(), &self.notify_defaults)
+                    .await?;
+            for dialog in &refreshed {
+                self.dialog_cache.insert(dialog.id, dialog.clone());
+            }
+            events.send(Event::DialogMetadata(refreshed)).await;
+        }
+        self.metadata_dirty = false;
+        self.dirty_peers.clear();
+        Ok(())
+    }
+
+    async fn dialog_page(&mut self, events: &mut Events) -> Result<()> {
+        for index in 0..2 {
+            if self.dialogs_done[index] {
+                continue;
+            }
+            let Some(iter) = self.dialogs[index].as_mut() else {
                 continue;
             };
-            self.peers.insert(id, dialog.peer_ref());
-            if let grammers_client::tl::enums::Dialog::Dialog(raw) = &dialog.raw
-                && let (grammers_client::tl::enums::Peer::Channel(channel), Some(pts)) =
-                    (&raw.peer, raw.pts)
-            {
-                self.session.flush()?;
-                self.archive
-                    .register_channel_baseline(channel.channel_id, pts)?;
+            let mut items = Vec::new();
+            for _ in 0..50 {
+                if self.peers.len() >= 2000 {
+                    self.dialogs_done[index] = true;
+                    break;
+                }
+                let Some(dialog) = iter.next().await? else {
+                    self.dialogs_done[index] = true;
+                    break;
+                };
+                let Some(mut item) = Dialog::from_telegram(
+                    &dialog,
+                    unix_now(),
+                    self.dialog_cache.len(),
+                    &self.notify_defaults,
+                ) else {
+                    continue;
+                };
+                item.archived = index == 1;
+                self.peers.insert(item.id, dialog.peer_ref());
+                if let grammers_client::tl::enums::Dialog::Dialog(raw) = &dialog.raw
+                    && let (grammers_client::tl::enums::Peer::Channel(channel), Some(pts)) =
+                        (&raw.peer, raw.pts)
+                {
+                    self.session.flush()?;
+                    self.archive
+                        .register_channel_baseline(channel.channel_id, pts)?;
+                }
+                self.dialog_cache.insert(item.id, item.clone());
+                items.push(item);
+                // Dialog previews are display-only; they may be stale and never enter the archive.
             }
-            items.push(Dialog {
-                id,
-                name: dialog.peer().name().unwrap_or("Диалог").to_owned(),
-            });
-            // Only opened history and live updates are archived; dialog previews can be stale.
+            events
+                .send(Event::Dialogs {
+                    items,
+                    archived: index == 1,
+                    done: self.dialogs_done[index],
+                })
+                .await;
         }
-        events.send(Event::Dialogs { items, done }).await;
         Ok(())
     }
 
     async fn command(&mut self, command: Command, events: &mut Events) -> Result<()> {
         match command {
+            Command::Qr { generation } if !self.ready => {
+                self.qr_generation = Some(generation);
+                self.login = None;
+                self.password = None;
+                match self.client.export_login_token(API_HASH).await {
+                    Ok(QrLogin::Pending(token)) => {
+                        let qr = LoginQr::new(generation, token.expires(), token.token())
+                            .ok_or("Invalid QR token")?;
+                        events.send(Event::Qr(qr)).await;
+                    }
+                    Ok(QrLogin::Authorized(_)) => self.prepare(events).await?,
+                    Err(SignInError::PasswordRequired(token)) => {
+                        self.password = Some(token);
+                        events.send(Event::QrPassword { generation }).await;
+                    }
+                    Err(_) => events.send(Event::QrError { generation }).await,
+                }
+            }
             Command::Phone(phone) if !self.ready => {
+                self.qr_generation = None;
                 if phone.len() < 6
                     || phone.len() > 32
                     || !phone.starts_with('+')
@@ -705,6 +905,7 @@ impl Worker {
                 }
             }
             Command::Password(password) if !self.ready => {
+                self.qr_generation = None;
                 let token = self.password.take().ok_or("Повтори запрос кода входа")?;
                 match self.client.check_password(token, password.as_bytes()).await {
                     Ok(_) => {
@@ -719,6 +920,25 @@ impl Worker {
                 }
             }
             Command::Dialogs if self.ready => self.dialog_page(events).await?,
+            Command::RefreshFolders if self.ready => self.refresh_folders(events).await?,
+            Command::SaveFolder(folder) if self.ready => {
+                folders::save_folder(&self.client, &folder, &self.peers).await?;
+                events.send(Event::FolderSaved(folder)).await;
+                self.folders_dirty = true;
+                self.refresh_folders(events).await?;
+            }
+            Command::DeleteFolder(id) if self.ready => {
+                folders::delete_folder(&self.client, id).await?;
+                events.send(Event::FolderDeleted(id)).await;
+                self.folders_dirty = true;
+                self.refresh_folders(events).await?;
+            }
+            Command::Archive { chat, archived } if self.ready => {
+                let peer = *self.peers.get(&chat).ok_or("Диалог ещё не загружен")?;
+                folders::set_archived(&self.client, peer, archived).await?;
+                self.dirty_peers.insert(chat);
+                self.refresh_metadata(events).await?;
+            }
             Command::Open {
                 chat,
                 request,
@@ -792,7 +1012,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn read(&self, peer: PeerRef, max_id: i32) -> Result<()> {
+    async fn read(&mut self, peer: PeerRef, max_id: i32) -> Result<()> {
         match read_request(self.settings, peer, max_id) {
             Some(ReadRequest::Chat(request)) => {
                 self.client.invoke(&request).await?;
@@ -800,7 +1020,10 @@ impl Worker {
             Some(ReadRequest::Channel(request)) => {
                 self.client.invoke(&request).await?;
             }
-            None => {}
+            None => return Ok(()),
+        }
+        if let Some(chat) = peer.id.bot_api_dialog_id() {
+            self.dirty_peers.insert(chat);
         }
         Ok(())
     }
@@ -868,24 +1091,37 @@ impl Worker {
                         return Ok(self.view.is_some_and(|view| view.chat == record.chat_id));
                     }
                 }
+                self.dirty_peers.insert(record.chat_id);
                 if let Some(peer) = message.peer() {
                     if let Some(reference) = peer.to_ref().await? {
                         self.peers.insert(record.chat_id, reference);
                     }
-                    events
-                        .send(Event::Dialogs {
-                            items: vec![Dialog {
+                    if let Some(dialog) = self.dialog_cache.get_mut(&record.chat_id) {
+                        if record.timestamp >= dialog.date {
+                            dialog.preview.clone_from(&record.text);
+                            dialog.date = record.timestamp;
+                        }
+                        dialog.name = peer.name().unwrap_or("Диалог").to_owned();
+                        events
+                            .send(Event::DialogMetadata(vec![dialog.clone()]))
+                            .await;
+                    } else {
+                        // Resolve the authoritative folder/unread state before exposing a new chat.
+                        self.dialog_cache.insert(
+                            record.chat_id,
+                            Dialog {
                                 id: record.chat_id,
                                 name: peer.name().unwrap_or("Диалог").to_owned(),
-                            }],
-                            done: false,
-                        })
-                        .await;
+                                ..Default::default()
+                            },
+                        );
+                    }
                 }
                 self.archive.record(&record, self.settings.keep_edits)?;
                 Ok(self.view.is_some_and(|view| view.chat == record.chat_id))
             }
             Update::MessageDeleted(deletion) => {
+                self.metadata_dirty = true;
                 let refresh = if let Some(view) = self.view {
                     let scope = self.peers.get(&view.chat).and_then(|p| {
                         if p.id.kind() == PeerKind::Channel {
@@ -906,6 +1142,17 @@ impl Worker {
                 )?;
                 Ok(refresh)
             }
+            Update::Raw(raw) => {
+                match folders::metadata_change(&raw.raw) {
+                    folders::MetadataChange::Folders => self.folders_dirty = true,
+                    folders::MetadataChange::Notifications | folders::MetadataChange::All => {
+                        self.metadata_dirty = true
+                    }
+                    folders::MetadataChange::Peers(ids) => self.dirty_peers.extend(ids),
+                    folders::MetadataChange::None => {}
+                }
+                Ok(false)
+            }
             _ => Ok(false),
         }
     }
@@ -914,6 +1161,35 @@ impl Worker {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn qr_notification_bridge_preserves_every_original_update() {
+        use grammers_client::tl;
+        use grammers_session::updates::UpdatesLike;
+        let (source, incoming) = mpsc::channel(4);
+        let (outgoing, mut sink) = mpsc::channel(4);
+        let (signal, changed) = watch::channel(0u64);
+        let bridge = tokio::spawn(login_update_bridge(incoming, outgoing, signal));
+        source
+            .send(UpdatesLike::Updates(
+                tl::types::UpdateShort {
+                    update: tl::enums::Update::LoginToken,
+                    date: 1,
+                }
+                .into(),
+            ))
+            .await
+            .unwrap();
+        source.send(UpdatesLike::ConnectionClosed).await.unwrap();
+        assert!(matches!(sink.recv().await, Some(UpdatesLike::Updates(_))));
+        assert!(matches!(
+            sink.recv().await,
+            Some(UpdatesLike::ConnectionClosed)
+        ));
+        assert_eq!(*changed.borrow(), 1);
+        drop(source);
+        bridge.await.unwrap();
+    }
 
     #[tokio::test]
     #[ignore = "Live Telegram network check; always creates an empty unauthenticated profile"]
@@ -1053,10 +1329,18 @@ mod tests {
             archive,
             settings: Settings::default(),
             peers: HashMap::new(),
-            dialogs: None,
+            dialogs: [None, None],
+            dialog_cache: HashMap::new(),
+            dialogs_done: [false, false],
+            notify_defaults: NotifyDefaults::default(),
+            folders_dirty: false,
+            metadata_dirty: false,
+            dirty_peers: HashSet::new(),
+            self_id: 0,
             view: None,
             login: None,
             password: None,
+            qr_generation: None,
             ready: false,
             bootstrap: false,
             last_acked: None,
@@ -1101,4 +1385,12 @@ fn message_record(message: &TelegramMessage) -> Result<Message> {
         deleted: false,
         edits: 0,
     })
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .min(i64::MAX as u64) as i64
 }

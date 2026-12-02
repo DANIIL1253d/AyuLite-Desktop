@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod chat_ui;
 mod settings;
+mod ui_icons;
 use std::{
     path::PathBuf,
     time::{Duration, Instant},

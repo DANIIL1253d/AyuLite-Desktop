@@ -15,10 +15,37 @@ use crate::peer::Dialog;
 
 const MAX_LIMIT: usize = 100;
 
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    #[test]
+    fn main_and_archive_iterators_keep_independent_server_scopes() {
+        let pool = grammers_mtsender::SenderPool::new(
+            std::sync::Arc::new(grammers_session::storages::MemorySession::default()),
+            1,
+        );
+        let client = Client::new(pool.handle);
+        let main = client.iter_dialogs().folder_id(0);
+        let archive = client.iter_dialogs().folder_id(1);
+        assert_eq!(main.request.folder_id, Some(0));
+        assert_eq!(archive.request.folder_id, Some(1));
+        assert_eq!(client.iter_dialogs().request.folder_id, None);
+    }
+}
+
 /// Iterator returned by [`Client::iter_dialogs`].
 pub type DialogIter = IterBuffer<tl::functions::messages::GetDialogs, Dialog>;
 
 impl DialogIter {
+    /// Restrict iteration to the main list (0) or archive (1).
+    /// Set this before requesting the first dialog.
+    pub fn folder_id(mut self, folder_id: i32) -> Self {
+        assert!(matches!(folder_id, 0 | 1), "folder_id must be 0 or 1");
+        self.request.folder_id = Some(folder_id);
+        self
+    }
+
     fn new(client: &Client) -> Self {
         // TODO let users tweak all the options from the request
         Self::from_request(

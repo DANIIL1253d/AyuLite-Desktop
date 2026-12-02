@@ -23,6 +23,7 @@ pub struct Actions {
     pub close: bool,
     pub login: bool,
     pub reconnect: bool,
+    pub folders: bool,
 }
 
 pub struct Panel {
@@ -243,7 +244,9 @@ impl Panel {
             self.page = Page::Privacy;
         }
         self.row(ui, 3, "Настройки чатов", "Недоступно", false);
-        self.row(ui, 4, "Папки с чатами", "Недоступно", false);
+        actions.folders |= self
+            .row(ui, 4, "Папки с чатами", "", stage == Stage::Ready)
+            .clicked();
         if self.row(ui, 5, "Продвинутые настройки", "", true).clicked() {
             self.page = Page::Advanced;
         }
