@@ -1,11 +1,7 @@
 use crate::ui_icons::{Icon, Icons};
 use ayulite_rust::folders::Dialog;
+use ayulite_rust::theme::{colors, motion};
 use eframe::egui::{self, Color32, Rect};
-
-const MUTED: Color32 = Color32::from_rgb(127, 145, 164);
-const TEXT: Color32 = Color32::from_rgb(245, 245, 245);
-const ACTIVE: Color32 = Color32::from_rgb(43, 82, 120);
-const BLUE: Color32 = Color32::from_rgb(104, 190, 228);
 
 pub fn display_time(timestamp: i64) -> String {
     #[cfg(windows)]
@@ -49,7 +45,7 @@ pub fn icon_button(
 ) -> egui::Response {
     let response = ui
         .add(
-            egui::Button::image(icons.image(icon, 24.0, MUTED))
+            egui::Button::image(icons.image(icon, 22.0, colors(ui.ctx()).secondary))
                 .frame(false)
                 .min_size(size),
         )
@@ -88,18 +84,19 @@ fn badge(painter: &egui::Painter, center: egui::Pos2, count: u32, muted: bool) {
     } else {
         count.to_string()
     };
-    let width = (label.len() as f32 * 7.0 + 12.0).max(19.0);
+    let c = colors(painter.ctx());
+    let width = (label.len() as f32 * 6.0 + 9.0).max(18.0);
     painter.rect_filled(
-        Rect::from_center_size(center, egui::vec2(width, 19.0)),
+        Rect::from_center_size(center, egui::vec2(width, 18.0)),
         10,
-        if muted { MUTED } else { BLUE },
+        if muted { c.muted_badge } else { c.badge },
     );
     painter.text(
         center,
         egui::Align2::CENTER_CENTER,
         label,
         egui::FontId::proportional(12.0),
-        Color32::from_rgb(23, 33, 43),
+        c.badge_text,
     );
 }
 
@@ -110,19 +107,15 @@ pub fn unread_badge<'a>(dialogs: impl Iterator<Item = &'a Dialog>) -> u32 {
         .min(u32::MAX as usize) as u32
 }
 
-pub fn folder_button(
-    ui: &mut egui::Ui,
-    icons: &Icons,
-    icon: Icon,
-    title: &str,
-    selected: bool,
-    unread: u32,
-) -> egui::Response {
-    let response = ui.add(
-        egui::Button::new("")
-            .frame(false)
-            .min_size(egui::vec2(72.0, 62.0)),
+pub fn folder_tab(ui: &mut egui::Ui, title: &str, selected: bool, unread: u32) -> egui::Response {
+    let c = colors(ui.ctx());
+    let label = ui.painter().layout_no_wrap(
+        title.to_owned(),
+        egui::FontId::proportional(13.0),
+        c.secondary,
     );
+    let width = label.size().x + 20.0 + if unread > 0 { 26.0 } else { 0.0 };
+    let (r, response) = ui.allocate_exact_size(egui::vec2(width, 38.0), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -131,81 +124,105 @@ pub fn folder_button(
             title,
         )
     });
-    let rect = response.rect;
-    let p = ui.painter();
-    if selected || response.hovered() || response.has_focus() {
-        p.rect_filled(rect, 0, Color32::from_rgb(32, 43, 54));
-    }
-    if selected {
-        p.rect_filled(
-            Rect::from_min_size(rect.left_top(), egui::vec2(3.0, 62.0)),
-            0,
-            BLUE,
+    let t = ui.ctx().animate_bool_with_time(
+        response.id.with("active"),
+        selected,
+        motion(ui.ctx()).seconds(),
+    );
+    let hover = ui.ctx().animate_bool_with_time(
+        response.id.with("hover"),
+        response.hovered(),
+        motion(ui.ctx()).seconds(),
+    );
+    ui.painter()
+        .rect_filled(r, 0, c.hover.gamma_multiply(hover));
+    ui.painter().galley(
+        r.left_top() + egui::vec2(12.0, 10.0),
+        label,
+        if selected { c.accent } else { c.secondary },
+    );
+    if unread > 0 {
+        badge(
+            ui.painter(),
+            egui::pos2(r.right() - 16.0, r.center().y),
+            unread,
+            true,
         );
     }
-    icons.paint(
-        p,
-        icon,
-        Rect::from_center_size(
-            egui::pos2(rect.center().x, rect.top() + 23.0),
-            egui::Vec2::splat(32.0),
-        ),
-        if selected {
-            BLUE
-        } else {
-            Color32::from_rgb(118, 140, 158)
-        },
-    );
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        title.to_owned(),
-        egui::FontId::proportional(11.0),
-        if selected { BLUE } else { MUTED },
-    );
-    job.wrap.max_width = 66.0;
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    let galley = p.layout_job(job);
-    p.galley(
-        egui::pos2(rect.center().x - galley.size().x / 2.0, rect.top() + 43.0),
-        galley,
-        MUTED,
-    );
-    badge(
-        p,
-        egui::pos2(rect.right() - 15.0, rect.top() + 14.0),
-        unread,
-        false,
-    );
-    response.on_hover_text(title)
+    if t > 0.0 {
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                egui::pos2(r.left() + 10.0, r.bottom() - 2.0),
+                egui::vec2((r.width() - 20.0) * t, 2.0),
+            ),
+            1,
+            c.accent,
+        );
+    }
+    response
 }
 
-fn avatar(painter: &egui::Painter, dialog: &Dialog, center: egui::Pos2) {
-    let colors = [
+pub fn avatar(
+    ui: &egui::Ui,
+    dialog: &Dialog,
+    center: egui::Pos2,
+    radius: f32,
+    texture: Option<egui::TextureId>,
+) {
+    if let Some(texture) = texture {
+        egui::Image::new((texture, egui::Vec2::splat(radius * 2.0)))
+            .corner_radius(radius)
+            .paint_at(
+                ui,
+                Rect::from_center_size(center, egui::Vec2::splat(radius * 2.0)),
+            );
+        return;
+    }
+    let p = ui.painter();
+    let palette = [
         Color32::from_rgb(88, 153, 214),
         Color32::from_rgb(96, 182, 151),
         Color32::from_rgb(187, 121, 196),
         Color32::from_rgb(219, 159, 92),
         Color32::from_rgb(215, 113, 116),
     ];
-    painter.circle_filled(
+    p.circle_filled(
         center,
-        23.0,
-        colors[dialog.id.unsigned_abs() as usize % colors.len()],
+        radius,
+        if dialog.saved_messages {
+            Color32::from_rgb(99, 74, 153)
+        } else {
+            palette[dialog.id.unsigned_abs() as usize % palette.len()]
+        },
     );
-    let initials = dialog
-        .name
-        .split_whitespace()
-        .take(2)
-        .filter_map(|s| s.chars().next())
-        .flat_map(char::to_uppercase)
-        .collect::<String>();
-    painter.text(
-        center,
-        egui::Align2::CENTER_CENTER,
-        initials,
-        egui::FontId::proportional(19.0),
-        Color32::WHITE,
-    );
+    if dialog.saved_messages {
+        let r = Rect::from_center_size(center, egui::vec2(radius * 0.65, radius));
+        p.add(egui::Shape::closed_line(
+            vec![
+                r.left_top(),
+                r.right_top(),
+                r.right_bottom(),
+                r.center(),
+                r.left_bottom(),
+            ],
+            egui::Stroke::new(1.7_f32, Color32::WHITE),
+        ));
+    } else {
+        let initials = dialog
+            .name
+            .split_whitespace()
+            .take(2)
+            .filter_map(|s| s.chars().next())
+            .flat_map(char::to_uppercase)
+            .collect::<String>();
+        p.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            initials,
+            egui::FontId::proportional(radius * 0.8),
+            Color32::WHITE,
+        );
+    }
 }
 
 pub fn dialog_row(
@@ -213,7 +230,9 @@ pub fn dialog_row(
     icons: &Icons,
     dialog: &Dialog,
     selected: bool,
+    texture: Option<egui::TextureId>,
 ) -> egui::Response {
+    let c = colors(ui.ctx());
     let response = ui
         .push_id(dialog.id, |ui| {
             ui.add(
@@ -242,75 +261,97 @@ pub fn dialog_row(
     });
     let r = response.rect;
     let p = ui.painter();
-    if selected || response.hovered() || response.has_focus() {
-        p.rect_filled(
-            r,
-            0,
-            if selected {
-                ACTIVE
-            } else {
-                Color32::from_rgb(32, 43, 54)
-            },
-        );
+    let t = ui.ctx().animate_bool_with_time(
+        response.id.with("hover"),
+        response.hovered() || response.has_focus(),
+        motion(ui.ctx()).seconds(),
+    );
+    if selected {
+        p.rect_filled(r, 0, c.active);
+    } else if t > 0.0 {
+        p.rect_filled(r, 0, c.hover.gamma_multiply(t));
     }
-    avatar(p, dialog, egui::pos2(r.left() + 33.0, r.top() + 31.0));
-    let x = r.left() + 68.0;
+    avatar(
+        ui,
+        dialog,
+        egui::pos2(r.left() + 33.0, r.top() + 31.0),
+        23.0,
+        texture.filter(|_| !dialog.saved_messages),
+    );
+    let mut x = r.left() + 68.0;
+    if matches!(
+        dialog.kind,
+        ayulite_rust::folders::DialogKind::Group
+            | ayulite_rust::folders::DialogKind::Community
+            | ayulite_rust::folders::DialogKind::Channel
+    ) {
+        icons.paint(
+            p,
+            if dialog.kind == ayulite_rust::folders::DialogKind::Channel {
+                Icon::Channels
+            } else {
+                Icon::Groups
+            },
+            Rect::from_min_size(egui::pos2(x, r.top() + 13.0), egui::Vec2::splat(11.0)),
+            if selected { c.active_name } else { c.name },
+        );
+        x += 14.0;
+    }
+    let name = if dialog.saved_messages {
+        "Избранное"
+    } else {
+        &dialog.name
+    };
     text(
         p,
-        &dialog.name,
-        egui::pos2(x, r.top() + 8.0),
-        r.width() - 132.0,
-        16.0,
-        TEXT,
+        name,
+        egui::pos2(x, r.top() + 10.0),
+        r.width() - 136.0,
+        13.5,
+        if selected { c.active_name } else { c.name },
     );
     if dialog.date != 0 {
         text(
             p,
             &display_time(dialog.date),
-            egui::pos2(r.right() - 45.0, r.top() + 11.0),
+            egui::pos2(r.right() - 45.0, r.top() + 12.0),
             40.0,
-            12.0,
-            MUTED,
+            11.0,
+            if selected { c.active_date } else { c.date },
         );
     }
     text(
         p,
         &dialog.preview,
-        egui::pos2(x, r.top() + 33.0),
-        r.width() - 116.0,
-        15.0,
+        egui::pos2(x, r.top() + 34.0),
+        r.width() - 113.0,
+        13.0,
         if selected {
-            Color32::from_rgb(199, 218, 235)
+            c.active_preview
         } else {
-            MUTED
+            c.preview
         },
     );
     if dialog.unread > 0 || dialog.unread_mark {
         badge(
             p,
-            egui::pos2(r.right() - 23.0, r.top() + 43.0),
+            egui::pos2(r.right() - 22.0, r.top() + 42.0),
             dialog.unread.max(1),
             dialog.muted,
         );
-    } else if dialog.pinned {
+    } else if dialog.pinned || dialog.archived {
         icons.paint(
             p,
-            Icon::Pin,
+            if dialog.pinned {
+                Icon::Pin
+            } else {
+                Icon::Archive
+            },
             Rect::from_center_size(
-                egui::pos2(r.right() - 21.0, r.top() + 43.0),
-                egui::Vec2::splat(16.0),
+                egui::pos2(r.right() - 20.0, r.top() + 43.0),
+                egui::Vec2::splat(14.0),
             ),
-            MUTED,
-        );
-    } else if dialog.archived {
-        icons.paint(
-            p,
-            Icon::Archive,
-            Rect::from_center_size(
-                egui::pos2(r.right() - 21.0, r.top() + 43.0),
-                egui::Vec2::splat(16.0),
-            ),
-            MUTED,
+            c.secondary,
         );
     }
     if dialog.muted {
@@ -318,70 +359,89 @@ pub fn dialog_row(
             p,
             Icon::Mute,
             Rect::from_center_size(
-                egui::pos2(r.right() - 57.0, r.top() + 18.0),
-                egui::Vec2::splat(13.0),
+                egui::pos2(r.right() - 57.0, r.top() + 19.0),
+                egui::Vec2::splat(12.0),
             ),
-            MUTED,
+            c.secondary,
         );
     }
     response
 }
 
-pub fn archive_row(ui: &mut egui::Ui, icons: &Icons, preview: &str, unread: u32) -> egui::Response {
+pub fn archive_row(
+    ui: &mut egui::Ui,
+    _icons: &Icons,
+    _preview: &str,
+    unread: u32,
+) -> egui::Response {
+    let c = colors(ui.ctx());
     let response = ui.add(
         egui::Button::new("")
             .frame(false)
-            .min_size(egui::vec2(ui.available_width(), 62.0)),
+            .min_size(egui::vec2(ui.available_width(), 40.0)),
     );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Архив чатов")
     });
     let r = response.rect;
-    let p = ui.painter();
-    if response.hovered() || response.has_focus() {
-        p.rect_filled(r, 0, Color32::from_rgb(32, 43, 54));
-    }
-    p.circle_filled(
-        egui::pos2(r.left() + 33.0, r.top() + 31.0),
-        23.0,
-        Color32::from_rgb(74, 94, 113),
+    let t = ui.ctx().animate_bool_with_time(
+        response.id,
+        response.hovered(),
+        motion(ui.ctx()).seconds(),
     );
-    icons.paint(
-        p,
-        Icon::Archive,
-        Rect::from_center_size(
-            egui::pos2(r.left() + 33.0, r.top() + 31.0),
-            egui::Vec2::splat(28.0),
-        ),
-        Color32::WHITE,
-    );
+    ui.painter().rect_filled(r, 0, c.hover.gamma_multiply(t));
     text(
-        p,
+        ui.painter(),
         "Архив",
-        egui::pos2(r.left() + 68.0, r.top() + 8.0),
-        r.width() - 118.0,
-        16.0,
-        TEXT,
-    );
-    text(
-        p,
-        if preview.is_empty() {
-            "Архивированные чаты"
-        } else {
-            preview
-        },
-        egui::pos2(r.left() + 68.0, r.top() + 33.0),
-        r.width() - 118.0,
-        15.0,
-        MUTED,
+        egui::pos2(r.left() + 18.0, r.top() + 11.0),
+        r.width() - 65.0,
+        13.0,
+        c.name,
     );
     badge(
-        p,
-        egui::pos2(r.right() - 23.0, r.top() + 43.0),
+        ui.painter(),
+        egui::pos2(r.right() - 25.0, r.center().y),
         unread,
         true,
     );
     response
+}
+
+pub fn message_job(
+    message: &ayulite_rust::model::Message,
+    c: ayulite_rust::theme::Colors,
+    read: bool,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &message.text,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(14.0),
+            color: if message.outgoing { c.out_fg } else { c.in_fg },
+            ..Default::default()
+        },
+    );
+    let status = if message.outgoing {
+        if read { " ✓✓" } else { " ✓" }
+    } else {
+        ""
+    };
+    job.append(
+        &format!("   {}{}", display_time(message.timestamp), status),
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(11.0),
+            color: if message.outgoing {
+                c.out_time
+            } else {
+                c.in_time
+            },
+            valign: egui::Align::BOTTOM,
+            ..Default::default()
+        },
+    );
+    job
 }
 
 pub fn paint_qr(painter: &egui::Painter, code: &qrcodegen::QrCode, rect: Rect) {

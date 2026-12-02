@@ -1,11 +1,6 @@
+use ayulite_rust::theme::{Appearance, Motion, colors, motion};
 use ayulite_rust::{backend::Stage, network::ConnectionMode, policy::Settings};
 use eframe::egui::{self, Color32, RichText};
-
-const PANEL: Color32 = Color32::from_rgb(23, 33, 43);
-const DIVIDER: Color32 = Color32::from_rgb(14, 22, 33);
-const TEXT: Color32 = Color32::from_rgb(235, 239, 242);
-const SECONDARY: Color32 = Color32::from_rgb(140, 157, 172);
-const BLUE: Color32 = Color32::from_rgb(106, 184, 232);
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Page {
@@ -16,6 +11,7 @@ pub enum Page {
     Advanced,
     Connection,
     About,
+    Appearance,
 }
 
 #[derive(Default)]
@@ -24,6 +20,8 @@ pub struct Actions {
     pub login: bool,
     pub reconnect: bool,
     pub folders: bool,
+    pub import_theme: bool,
+    pub theme_preset: Option<u8>,
 }
 
 pub struct Panel {
@@ -85,6 +83,7 @@ impl Panel {
         let page = match std::env::var("AYULITE_PREVIEW_PAGE").as_deref() {
             Ok("ayulite") => Page::AyuLite,
             Ok("connection") => Page::Connection,
+            Ok("appearance") => Page::Appearance,
             _ => Page::Main,
         };
         Self {
@@ -98,23 +97,25 @@ impl Panel {
         &mut self,
         context: &egui::Context,
         settings: &mut Settings,
+        appearance: &mut Appearance,
         stage: Stage,
         editable: bool,
-        route: &str,
-        error: Option<&str>,
+        connection: (&str, Option<&str>),
     ) -> Actions {
+        let (route, error) = connection;
+        let c = colors(context);
         let mut actions = Actions::default();
         let screen = context.content_rect();
         let width = 440.0_f32.min(screen.width() - 32.0);
         let height = 680.0_f32.min(screen.height() - 48.0);
         let response = egui::Modal::new(egui::Id::new("telegram-settings"))
-            .area(egui::Modal::default_area(egui::Id::new("telegram-settings")).fade_in(false))
-            .frame(egui::Frame::new().fill(PANEL).corner_radius(8))
+            .area(egui::Modal::default_area(egui::Id::new("telegram-settings")).fade_in(appearance.motion!=Motion::Off))
+            .frame(egui::Frame::new().fill(c.box_bg).corner_radius(8))
             .show(context, |ui| {
                 ui.set_width(width);
                 ui.set_height(height);
                 ui.style_mut().spacing.item_spacing = egui::vec2(0.0, 0.0);
-                ui.style_mut().visuals.override_text_color = Some(TEXT);
+                ui.style_mut().visuals.override_text_color = Some(c.text);
                 egui::Frame::new().inner_margin(12).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if self.page != Page::Main && ui.add_sized([32.0, 32.0], egui::Button::new(RichText::new("←").size(23.0)).frame(false)).on_hover_text("Назад").clicked() {
@@ -123,13 +124,37 @@ impl Panel {
                         ui.add_space(12.0);
                         ui.label(RichText::new(self.title()).size(20.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            actions.close |= ui.add_sized([32.0, 32.0], egui::Button::new(RichText::new("×").size(26.0).color(SECONDARY)).frame(false)).on_hover_text("Закрыть настройки").clicked();
+                            actions.close |= ui.add_sized([32.0, 32.0], egui::Button::new(RichText::new("×").size(26.0).color(c.secondary)).frame(false)).on_hover_text("Закрыть настройки").clicked();
                         });
                     });
                 });
                 ui.separator();
                 egui::ScrollArea::vertical().id_salt(("settings-page", self.page as u8)).max_height(height - 72.0).auto_shrink([false, false]).show(ui, |ui| {
                     match self.page {
+                        Page::Appearance => {
+                            heading(ui,"Цветовая тема");
+                            egui::Frame::new().inner_margin(egui::Margin::symmetric(24,12)).show(ui,|ui| {
+                                ui.label(RichText::new(&appearance.theme.name).size(16.0));
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    for (id,label) in [(0,"Графит"),(1,"Ночная"),(2,"Дневная")] {
+                                        if ui.button(label).clicked() {actions.theme_preset=Some(id);}
+                                    }
+                                });
+                                ui.add_space(12.0);
+                                actions.import_theme |= ui.button("Выбрать тему из файла…").clicked();
+                            });
+                            note(ui,"Поддерживаются .tdesktop-theme и .tdesktop-palette из Telegram Desktop: цвета, прозрачность, ссылки на цвета и фон темы");
+                            divider(ui);
+                            heading(ui,"Анимации интерфейса");
+                            egui::Frame::new().inner_margin(egui::Margin::symmetric(24,12)).show(ui,|ui| {
+                                for (value,label) in [(Motion::Off,"Выключены"),(Motion::Normal,"Обычные"),(Motion::Smooth,"Плавные")] {
+                                    ui.add_space(8.0);
+                                    ui.radio_value(&mut appearance.motion,value,RichText::new(label).size(15.0));
+                                }
+                            });
+                            note(ui,"Переходы между чатами и папками, подсветка, переключатели и открытие панели информации. Выключение анимаций действует сразу");
+                        }
                         Page::Main => self.main(ui, stage, &mut actions),
                         Page::AyuLite => {
                             heading(ui, "Приватность");
@@ -202,10 +227,12 @@ impl Panel {
             Page::Advanced => "Продвинутые настройки",
             Page::Connection => "Соединение",
             Page::About => "О приложении",
+            Page::Appearance => "Настройки чатов",
         }
     }
 
     fn main(&mut self, ui: &mut egui::Ui, stage: Stage, actions: &mut Actions) {
+        let c = colors(ui.ctx());
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(24, 16))
             .show(ui, |ui| {
@@ -224,9 +251,9 @@ impl Panel {
                         );
                         ui.add_space(4.0);
                         if stage == Stage::Ready {
-                            ui.label(RichText::new("Подключён").color(BLUE));
+                            ui.label(RichText::new("Подключён").color(c.accent));
                         } else if stage == Stage::Connecting {
-                            ui.label(RichText::new("Подключение к Telegram…").color(SECONDARY));
+                            ui.label(RichText::new("Подключение к Telegram…").color(c.secondary));
                         } else {
                             actions.login |= ui.link("Войти в Telegram").clicked();
                         }
@@ -243,7 +270,9 @@ impl Panel {
         if self.row(ui, 2, "Конфиденциальность", "", true).clicked() {
             self.page = Page::Privacy;
         }
-        self.row(ui, 3, "Настройки чатов", "Недоступно", false);
+        if self.row(ui, 3, "Настройки чатов", "", true).clicked() {
+            self.page = Page::Appearance;
+        }
         actions.folders |= self
             .row(ui, 4, "Папки с чатами", "", stage == Stage::Ready)
             .clicked();
@@ -270,6 +299,7 @@ impl Panel {
         value: &str,
         enabled: bool,
     ) -> egui::Response {
+        let c = colors(ui.ctx());
         let button = egui::Button::new("")
             .frame(false)
             .sense(egui::Sense::click());
@@ -279,8 +309,7 @@ impl Panel {
         );
         let rect = response.rect;
         if response.hovered() || response.has_focus() {
-            ui.painter()
-                .rect_filled(rect, 0, Color32::from_rgb(32, 45, 59));
+            ui.painter().rect_filled(rect, 0, c.hover);
         }
         ui.painter().image(
             self.icons[icon].id(),
@@ -290,9 +319,9 @@ impl Panel {
             ),
             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
             if enabled {
-                SECONDARY
+                c.secondary
             } else {
-                Color32::from_rgb(102, 120, 136)
+                c.secondary.gamma_multiply(0.6)
             },
         );
         ui.painter().text(
@@ -300,14 +329,14 @@ impl Panel {
             egui::Align2::LEFT_CENTER,
             title,
             egui::FontId::proportional(15.0),
-            if enabled { TEXT } else { SECONDARY },
+            if enabled { c.text } else { c.secondary },
         );
         ui.painter().text(
             egui::pos2(rect.right() - 24.0, rect.center().y),
             egui::Align2::RIGHT_CENTER,
             value,
             egui::FontId::proportional(13.0),
-            SECONDARY,
+            c.secondary,
         );
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, title));
@@ -316,6 +345,7 @@ impl Panel {
 }
 
 fn heading(ui: &mut egui::Ui, title: &str) {
+    let c = colors(ui.ctx());
     egui::Frame::new()
         .inner_margin(egui::Margin {
             left: 24,
@@ -324,25 +354,28 @@ fn heading(ui: &mut egui::Ui, title: &str) {
             bottom: 8,
         })
         .show(ui, |ui| {
-            ui.label(RichText::new(title).color(BLUE).size(15.0));
+            ui.label(RichText::new(title).color(c.accent).size(15.0));
         });
 }
 
 fn note(ui: &mut egui::Ui, text: &str) {
+    let c = colors(ui.ctx());
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(24, 12))
         .show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(text).size(13.0).color(SECONDARY)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).size(13.0).color(c.secondary)).wrap());
         });
 }
 
 fn divider(ui: &mut egui::Ui) {
+    let c = colors(ui.ctx());
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 0, DIVIDER);
+    ui.painter().rect_filled(rect, 0, c.history);
 }
 
 fn switch_row(ui: &mut egui::Ui, value: &mut bool, title: &str, description: &str) {
+    let c = colors(ui.ctx());
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(24, 12))
         .show(ui, |ui| {
@@ -357,7 +390,7 @@ fn switch_row(ui: &mut egui::Ui, value: &mut bool, title: &str, description: &st
                         ui.add_space(4.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(description).size(13.0).color(SECONDARY),
+                                RichText::new(description).size(13.0).color(c.secondary),
                             )
                             .wrap(),
                         );
@@ -378,36 +411,80 @@ fn switch_row(ui: &mut egui::Ui, value: &mut bool, title: &str, description: &st
                         title,
                     )
                 });
+                let t = ui.ctx().animate_bool_with_time(
+                    response.id,
+                    *value,
+                    motion(ui.ctx()).seconds(),
+                );
                 let track = egui::Rect::from_center_size(rect.center(), egui::vec2(32.0, 14.0));
                 ui.painter().rect_filled(
                     track,
                     7,
                     if *value {
-                        Color32::from_rgb(62, 117, 153)
+                        c.accent.gamma_multiply(0.65)
                     } else {
-                        Color32::from_rgb(73, 89, 104)
+                        c.secondary.gamma_multiply(0.45)
                     },
                 );
                 ui.painter().circle_filled(
-                    egui::pos2(
-                        track.left() + if *value { 25.0 } else { 7.0 },
-                        track.center().y,
-                    ),
+                    egui::pos2(track.left() + 7.0 + 18.0 * t, track.center().y),
                     9.0,
-                    if *value {
-                        BLUE
-                    } else {
-                        Color32::from_rgb(150, 164, 176)
-                    },
+                    if *value { c.accent } else { c.secondary },
                 );
                 if response.has_focus() {
                     ui.painter().rect_stroke(
                         rect,
                         4,
-                        egui::Stroke::new(1.0_f32, BLUE),
+                        egui::Stroke::new(1.0_f32, c.accent),
                         egui::StrokeKind::Inside,
                     );
                 }
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn knob(context: &egui::Context, time: f64, value: bool) -> f32 {
+        let mut value = value;
+        let output = context.run(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(440.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    switch_row(ui, &mut value, "Fixture switch", "Animation check")
+                });
+            },
+        );
+        fn find(shape: &egui::Shape) -> Option<f32> {
+            match shape {
+                egui::Shape::Circle(c) if (c.radius - 9.0).abs() < 0.1 => Some(c.center.x),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(find),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|s| find(&s.shape)).unwrap()
+    }
+    #[test]
+    fn smooth_switch_moves_between_frames_and_off_switch_is_immediate() {
+        let context = egui::Context::default();
+        let mut appearance = Appearance::default();
+        appearance.install(&context);
+        let start = knob(&context, 0.0, false);
+        knob(&context, 0.01, true);
+        let middle = knob(&context, 0.07, true);
+        let end = knob(&context, 0.5, true);
+        assert!(middle > start && middle < end, "{start} {middle} {end}");
+        assert!((end - start - 18.0).abs() < 0.1);
+        appearance.motion = Motion::Off;
+        appearance.install(&context);
+        assert!((knob(&context, 0.6, false) - start).abs() < 0.1);
+    }
 }

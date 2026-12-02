@@ -103,6 +103,10 @@ pub enum Stage {
 pub use crate::folders::Dialog;
 
 pub enum Command {
+    Avatar {
+        chat: i64,
+        photo: i64,
+    },
     Phone(Zeroizing<String>),
     Code(Zeroizing<String>),
     Password(Zeroizing<String>),
@@ -134,6 +138,11 @@ pub enum Command {
 }
 
 pub enum Event {
+    Avatar {
+        chat: i64,
+        photo: i64,
+        bytes: Option<Vec<u8>>,
+    },
     Stage(Stage),
     Status(String),
     Finished,
@@ -614,6 +623,7 @@ impl Worker {
         metadata.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut next_snapshot = tokio::time::Instant::now() + Duration::from_secs(120);
         let (sender, mut batches) = mpsc::channel(1);
+        let mut avatars = tokio::task::JoinSet::new();
         loop {
             if self.ready && pump.is_none() {
                 if self.archive.checkpoint()?.is_none() {
@@ -687,6 +697,15 @@ impl Worker {
                 }
                 command = commands.recv() => {
                     let Some(command) = command else { return Ok(false); };
+                    if let Command::Avatar {chat,photo}=command {
+                        if self.ready && avatars.len()<crate::avatars::PARALLEL
+                            && self.dialog_cache.get(&chat).is_some_and(|d| d.photo_id==Some(photo))
+                            && let Some(peer)=self.peers.get(&chat).copied() {
+                            let client=self.client.clone();
+                            avatars.spawn(async move { (chat,photo,crate::avatars::download(client,peer,photo).await) });
+                        } else { events.send(Event::Avatar {chat,photo,bytes:None}).await; }
+                        continue;
+                    }
                     let qr = match &command { Command::Qr { generation } => Some(*generation), _ => None };
                     let sent = match &command { Command::Send {chat,nonce,..} => Some((*chat,*nonce)), _ => None };
                     let result = tokio::time::timeout(Duration::from_secs(30), self.command(command, events)).await;
@@ -699,6 +718,9 @@ impl Worker {
                     }}
                     if let Some((chat,nonce)) = sent && self.last_acked != Some((chat,nonce)) { events.send(Event::Sent {chat,nonce,success:false}).await; }
                     events.send(Event::Finished).await;
+                }
+                avatar=avatars.join_next(), if !avatars.is_empty()=> {
+                    if let Some(Ok((chat,photo,bytes)))=avatar { events.send(Event::Avatar {chat,photo,bytes}).await; }
                 }
                 batch = batches.recv(), if pump.is_some() => {
                     let batch = match batch.ok_or("Update worker stopped")?? {

@@ -1,12 +1,14 @@
-use crate::chat_ui::{archive_row, dialog_row, folder_button, icon_button, paint_qr, unread_badge};
+use crate::chat_ui::{archive_row, dialog_row, folder_tab, icon_button, paint_qr, unread_badge};
 use crate::ui_icons::{Icon, Icons};
 use ayulite_rust::{
+    avatars::Cache as AvatarCache,
     backend::{Backend, Command, Dialog, Event, Stage},
     folders::{ChatFolder, Scope, sorted_dialogs},
     model::{Draft, MessageWindow},
     policy::Settings,
     profile::Profile,
     qr::{LoginQr, QrFlow},
+    theme::{Appearance, Colors, Theme},
 };
 use eframe::egui::{self, Color32, RichText};
 use std::{
@@ -16,14 +18,15 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-const MUTED: Color32 = Color32::from_rgb(127, 145, 164);
-const PANEL: Color32 = Color32::from_rgb(23, 33, 43);
-const RAIL: Color32 = Color32::from_rgb(14, 22, 33);
-const ACTIVE: Color32 = Color32::from_rgb(43, 82, 120);
-const TEXT: Color32 = Color32::from_rgb(245, 245, 245);
-const ACCENT: Color32 = Color32::from_rgb(104, 190, 228);
-
 pub struct App {
+    context: egui::Context,
+    appearance: Appearance,
+    colors: Colors,
+    wallpaper: Option<egui::TextureHandle>,
+    avatars: AvatarCache,
+    list_transition: Instant,
+    chat_transition: Instant,
+    info_open: bool,
     backend: Option<Backend>,
     profile: Option<Profile>,
     settings: Settings,
@@ -77,24 +80,6 @@ impl App {
         benchmark: Option<Duration>,
         invalid: Option<String>,
     ) -> Self {
-        context.set_visuals(egui::Visuals::dark());
-        let mut style = (*context.style()).clone();
-        style.visuals.panel_fill = PANEL;
-        style.visuals.override_text_color = Some(TEXT);
-        style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
-        style.visuals.window_fill = Color32::from_rgb(26, 38, 52);
-        style.visuals.extreme_bg_color = Color32::from_rgb(16, 25, 35);
-        style.visuals.selection.bg_fill = Color32::from_rgb(40, 90, 119);
-        style.visuals.selection.stroke.color = Color32::WHITE;
-        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(12.0, 8.0);
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, egui::FontId::proportional(16.0));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, egui::FontId::proportional(16.0));
-        context.set_style(style);
         if let Ok(font) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
             let mut fonts = egui::FontDefinitions::default();
             fonts
@@ -105,6 +90,21 @@ impl App {
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
                 .insert(0, "system".into());
+            for (name, path) in [
+                ("symbols", "C:\\Windows\\Fonts\\seguisym.ttf"),
+                ("emoji", "C:\\Windows\\Fonts\\seguiemj.ttf"),
+            ] {
+                if let Ok(data) = std::fs::read(path) {
+                    fonts
+                        .font_data
+                        .insert(name.into(), egui::FontData::from_owned(data).into());
+                    fonts
+                        .families
+                        .entry(egui::FontFamily::Proportional)
+                        .or_default()
+                        .push(name.into());
+                }
+            }
             context.set_fonts(fonts);
         }
         let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
@@ -134,6 +134,20 @@ impl App {
         let settings = profile
             .as_ref()
             .map_or_else(Settings::default, |p| p.settings);
+        let mut status = String::new();
+        let appearance = profile
+            .as_ref()
+            .map(|p| Appearance::load(&p.root))
+            .transpose()
+            .unwrap_or_else(|e| {
+                status =
+                    format!("Не удалось загрузить оформление: {e}. Файл сохранён без изменений");
+                None
+            })
+            .unwrap_or_default();
+        appearance.install(context);
+        let colors = Colors::new(&appearance.theme);
+        let wallpaper = load_wallpaper(context, &appearance.theme);
         let preview =
             cfg!(feature = "ui-preview") && std::env::var_os("AYULITE_PREVIEW_SCREEN").is_some();
         let backend = if let Some(profile) = profile.as_ref().filter(|_| !preview) {
@@ -149,11 +163,19 @@ impl App {
         };
         #[allow(unused_mut)]
         let mut app = Self {
+            context: context.clone(),
+            appearance,
+            colors,
+            wallpaper,
+            avatars: AvatarCache::default(),
+            list_transition: Instant::now() - Duration::from_secs(1),
+            chat_transition: Instant::now() - Duration::from_secs(1),
+            info_open: false,
             backend,
             profile,
             settings,
             stage: Stage::Connecting,
-            status: String::new(),
+            status,
             fatal,
             busy: 0,
             login: false,
@@ -220,6 +242,8 @@ impl App {
             self.secret.zeroize();
             self.login = false;
             self.dialogs.clear();
+            self.avatars = AvatarCache::default();
+            self.info_open = false;
             self.dialogs_done = [false, false];
             self.folders.clear();
             self.scope = Scope::All;
@@ -251,6 +275,15 @@ impl App {
 
     fn handle_event(&mut self, event: Event) {
         match event {
+            Event::Avatar { chat, photo, bytes } => {
+                let current = self
+                    .dialogs
+                    .iter()
+                    .find(|d| d.id == chat)
+                    .and_then(|d| d.photo_id);
+                self.avatars
+                    .finish(&self.context, (chat, photo), current, bytes, Instant::now());
+            }
             Event::Stage(stage) => self.set_stage(stage),
             Event::Status(status) => self.status = status,
             Event::Network { route, error } => {
@@ -358,6 +391,9 @@ impl App {
     }
 
     fn open(&mut self, chat: i64, before: Option<i32>) {
+        if self.selected != Some(chat) {
+            self.chat_transition = Instant::now();
+        }
         let request = self.request.wrapping_add(1);
         if self.send(Command::Open {
             chat,
@@ -412,10 +448,16 @@ impl App {
                 ui.heading("Подключение к Telegram");
                 ui.add_space(16.0);
                 ui.spinner();
-                ui.label(RichText::new(&self.connection_route).small().color(MUTED));
+                ui.label(
+                    RichText::new(&self.connection_route)
+                        .small()
+                        .color(self.colors.secondary),
+                );
                 if let Some(error) = &self.connection_error {
                     ui.add_space(10.0);
-                    ui.add(egui::Label::new(RichText::new(error).color(MUTED)).wrap());
+                    ui.add(
+                        egui::Label::new(RichText::new(error).color(self.colors.secondary)).wrap(),
+                    );
                 }
                 ui.add_space(16.0);
                 if ui.button("Повторить подключение").clicked()
@@ -445,7 +487,7 @@ impl App {
                             } else {
                                 "Загрузка QR…"
                             })
-                            .color(RAIL),
+                            .color(self.colors.history),
                         ),
                     );
                 }
@@ -464,7 +506,7 @@ impl App {
                             ),
                         ] {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(n).color(ACCENT).strong());
+                                ui.label(RichText::new(n).color(self.colors.accent).strong());
                                 ui.label(text);
                             });
                             ui.add_space(6.0);
@@ -497,12 +539,14 @@ impl App {
                 ui.add_space(30.0);
                 ui.label(RichText::new("AyuLite").size(30.0).strong());
                 ui.add_space(12.0);
-                ui.label(RichText::new("Telegram на вашем компьютере").color(MUTED));
+                ui.label(
+                    RichText::new("Telegram на вашем компьютере").color(self.colors.secondary),
+                );
                 ui.add_space(32.0);
                 if ui
                     .add_sized(
                         [260.0, 46.0],
-                        egui::Button::new("НАЧАТЬ ОБЩЕНИЕ").fill(ACTIVE),
+                        egui::Button::new("НАЧАТЬ ОБЩЕНИЕ").fill(self.colors.out_bg),
                     )
                     .clicked()
                 {
@@ -528,7 +572,7 @@ impl App {
                         Stage::Code => "Код отправлен в приложение Telegram",
                         _ => "Двухэтапная проверка включена для этого аккаунта",
                     })
-                    .color(MUTED),
+                    .color(self.colors.secondary),
                 );
                 ui.add_space(24.0);
                 ui.scope(|ui| {
@@ -558,7 +602,7 @@ impl App {
                         .add_enabled(
                             self.busy == 0,
                             egui::Button::new("ДАЛЕЕ")
-                                .fill(ACTIVE)
+                                .fill(self.colors.out_bg)
                                 .min_size(egui::vec2(320.0, 44.0)),
                         )
                         .clicked()
@@ -600,190 +644,236 @@ impl App {
     }
 
     fn sidebar(&mut self, context: &egui::Context) {
+        let c = self.colors;
         let mut chosen_scope = None;
         let mut edit = None;
-        let mut create = false;
-        egui::SidePanel::left("folder-rail")
-            .exact_width(72.0)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(RAIL))
-            .show(context, |ui| {
-                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                let menu = icon_button(ui, &self.icons, Icon::Menu, "Меню", egui::vec2(72.0, 54.0));
-                menu.context_menu(|ui| {
-                    if ui.button("Настройки").clicked() {
-                        self.settings_open = true;
-                        ui.close();
-                    }
-                    if ui.button("Папки с чатами").clicked() {
-                        self.folders_open = true;
-                        ui.close();
-                    }
-                });
-                if menu.clicked() {
-                    self.settings_panel.page = crate::settings::Page::Main;
-                    self.settings_open = true;
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("folder-rail-scroll")
-                    .show(ui, |ui| {
-                        if folder_button(
-                            ui,
-                            &self.icons,
-                            Icon::All,
-                            "Все чаты",
-                            self.scope == Scope::All,
-                            unread_badge(self.dialogs.iter().filter(|d| !d.archived)),
-                        )
-                        .clicked()
-                        {
-                            chosen_scope = Some(Scope::All);
-                        }
-                        for folder in &self.folders {
-                            let icon = if folder.groups && !folder.broadcasts {
-                                Icon::Groups
-                            } else if folder.broadcasts && !folder.groups {
-                                Icon::Channels
-                            } else {
-                                if folder.emoticon.as_deref() == Some("💼") {
-                                    Icon::Work
-                                } else {
-                                    Icon::Folder
-                                }
-                            };
-                            let response = folder_button(
-                                ui,
-                                &self.icons,
-                                icon,
-                                &folder.title,
-                                self.scope == Scope::Custom(folder.id),
-                                unread_badge(self.dialogs.iter().filter(|d| folder.contains(d))),
-                            );
-                            if response.clicked() {
-                                chosen_scope = Some(Scope::Custom(folder.id));
-                            }
-                            response.context_menu(|ui| {
-                                if self.busy != 0 {
-                                    ui.label("Дождись завершения действия");
-                                    return;
-                                }
-                                if ui.button("Изменить папку").clicked() {
-                                    edit = Some(folder.clone());
-                                    ui.close();
-                                }
-                            });
-                        }
-                        let response =
-                            folder_button(ui, &self.icons, Icon::Settings, "Папки", false, 0);
-                        if response.clicked() {
-                            self.folders_open = true;
-                        }
-                        response.context_menu(|ui| {
-                            if ui.button("Создать папку").clicked() {
-                                create = true;
-                                ui.close();
-                            }
-                        });
-                    });
-            });
-        if let Some(scope) = chosen_scope {
-            self.scope = scope;
-            self.search.clear();
-        }
-        if let Some(folder) = edit {
-            self.folder_editor = Some(folder);
-        }
-        if create {
-            self.new_folder();
-        }
         let mut selection = None;
         let mut command = None;
         let mut folder_change = None;
+        let own = self.dialogs.iter().find(|d| d.saved_messages).cloned();
         egui::SidePanel::left("dialogs")
             .resizable(true)
-            .default_width(326.0)
+            .default_width(341.0)
             .width_range(250.0..=450.0)
-            .frame(egui::Frame::new().fill(PANEL))
+            .frame(egui::Frame::new().fill(c.panel))
             .show(context, |ui| {
                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                 egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(10, 9))
+                    .inner_margin(egui::Margin::symmetric(8, 9))
                     .show(ui, |ui| {
-                        ui.visuals_mut().widgets.inactive.corner_radius = 18.into();
                         ui.horizontal(|ui| {
-                            if self.scope == Scope::Archive
-                                && icon_button(
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if self.scope == Scope::Archive {
+                                if icon_button(
                                     ui,
                                     &self.icons,
                                     Icon::Back,
                                     "Назад из архива",
-                                    egui::vec2(28.0, 35.0),
+                                    egui::vec2(34.0, 35.0),
+                                )
+                                .clicked()
+                                {
+                                    chosen_scope = Some(Scope::All);
+                                }
+                            } else {
+                                let menu = icon_button(
+                                    ui,
+                                    &self.icons,
+                                    Icon::Menu,
+                                    "Меню",
+                                    egui::vec2(34.0, 35.0),
+                                );
+                                egui::Popup::menu(&menu).show(|ui| {
+                                    if ui.button("Настройки").clicked() {
+                                        self.settings_panel.page = crate::settings::Page::Main;
+                                        self.settings_open = true;
+                                        ui.close();
+                                    }
+                                    if ui.button("Настройки чатов").clicked() {
+                                        self.settings_panel.page =
+                                            crate::settings::Page::Appearance;
+                                        self.settings_open = true;
+                                        ui.close();
+                                    }
+                                    if ui.button("Папки с чатами").clicked() {
+                                        self.folders_open = true;
+                                        ui.close();
+                                    }
+                                });
+                            }
+                            let search_width = (ui.available_width()
+                                - if own.is_some() { 36.0 } else { 0.0 })
+                            .max(40.0);
+                            ui.scope(|ui| {
+                                ui.visuals_mut().widgets.inactive.corner_radius = 18.into();
+                                ui.visuals_mut().widgets.hovered.corner_radius = 18.into();
+                                ui.visuals_mut().widgets.active.corner_radius = 18.into();
+                                ui.add_sized(
+                                    [search_width, 35.0],
+                                    egui::TextEdit::singleline(&mut self.search)
+                                        .hint_text(if self.scope == Scope::Archive {
+                                            "Поиск в архиве"
+                                        } else {
+                                            "Поиск"
+                                        })
+                                        .char_limit(256)
+                                        .margin(egui::Margin::symmetric(14, 7))
+                                        .background_color(c.search),
+                                )
+                                .on_hover_text("Поиск по загруженным чатам");
+                            });
+                            if let Some(own) = &own {
+                                let response = ui
+                                    .add(
+                                        egui::Button::new("")
+                                            .frame(false)
+                                            .min_size(egui::vec2(30.0, 35.0)),
+                                    )
+                                    .on_hover_text("Избранное");
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        ui.is_enabled(),
+                                        "Избранное",
+                                    )
+                                });
+                                let texture = visible_avatar(
+                                    &mut self.avatars,
+                                    self.backend.as_ref(),
+                                    context,
+                                    own,
+                                );
+                                crate::chat_ui::avatar(
+                                    ui,
+                                    own,
+                                    response.rect.center(),
+                                    13.0,
+                                    texture,
+                                );
+                                if response.clicked() {
+                                    selection = Some(own.id);
+                                }
+                            }
+                        });
+                    });
+                if self.scope != Scope::Archive && !self.folders.is_empty() {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("folder-tabs")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if folder_tab(
+                                    ui,
+                                    "Все",
+                                    self.scope == Scope::All,
+                                    unread_badge(self.dialogs.iter().filter(|d| !d.archived)),
+                                )
+                                .clicked()
+                                {
+                                    chosen_scope = Some(Scope::All);
+                                }
+                                for folder in &self.folders {
+                                    let response = folder_tab(
+                                        ui,
+                                        &folder.title,
+                                        self.scope == Scope::Custom(folder.id),
+                                        unread_badge(
+                                            self.dialogs.iter().filter(|d| folder.contains(d)),
+                                        ),
+                                    );
+                                    if response.clicked() {
+                                        chosen_scope = Some(Scope::Custom(folder.id));
+                                    }
+                                    response.context_menu(|ui| {
+                                        if self.busy == 0 && ui.button("Изменить папку").clicked()
+                                        {
+                                            edit = Some(folder.clone());
+                                            ui.close();
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                }
+                if self.scope == Scope::All
+                    && self.search.is_empty()
+                    && archive_row(
+                        ui,
+                        &self.icons,
+                        "",
+                        unread_badge(self.dialogs.iter().filter(|d| d.archived)),
+                    )
+                    .clicked()
+                {
+                    chosen_scope = Some(Scope::Archive);
+                }
+                let query = self.search.to_lowercase();
+                let dialogs = sorted_dialogs(&self.dialogs, self.scope, &self.folders)
+                    .into_iter()
+                    .filter(|d| query.is_empty() || d.name.to_lowercase().contains(&query))
+                    .collect::<Vec<_>>();
+                let done = match self.scope {
+                    Scope::All => self.dialogs_done[0],
+                    Scope::Archive => self.dialogs_done[1],
+                    Scope::Custom(_) => self.dialogs_done.iter().all(|d| *d),
+                };
+                if !done {
+                    egui::TopBottomPanel::bottom("more-dialogs")
+                        .frame(egui::Frame::new().fill(c.panel))
+                        .show_inside(ui, |ui| {
+                            if ui
+                                .add_enabled(
+                                    self.busy == 0,
+                                    egui::Button::new("Загрузить ещё")
+                                        .frame(false)
+                                        .min_size(egui::vec2(ui.available_width(), 34.0)),
                                 )
                                 .clicked()
                             {
-                                self.scope = Scope::All;
+                                command = Some(Command::Dialogs);
                             }
-                            egui::Frame::new()
-                                .fill(Color32::from_rgb(36, 47, 61))
-                                .corner_radius(18)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.search)
-                                            .hint_text(if self.scope == Scope::Archive {
-                                                "Поиск в архиве"
-                                            } else {
-                                                "Поиск"
-                                            })
-                                            .desired_width(f32::INFINITY)
-                                            .min_size(egui::vec2(0.0, 35.0))
-                                            .char_limit(256)
-                                            .margin(egui::Margin::symmetric(14, 6))
-                                            .frame(false),
-                                    )
-                                    .on_hover_text("Поиск по загруженным чатам");
-                                });
                         });
+                }
+                if dialogs.is_empty() {
+                    ui.add_space(28.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new(if !query.is_empty() {
+                                "Ничего не найдено"
+                            } else if done {
+                                "Здесь пока нет чатов"
+                            } else {
+                                "Загрузка чатов…"
+                            })
+                            .color(c.secondary),
+                        );
                     });
+                }
+                let progress = self
+                    .appearance
+                    .motion
+                    .progress(self.list_transition.elapsed());
+                if progress < 1.0 {
+                    context.request_repaint();
+                }
+                ui.set_opacity(progress);
                 egui::ScrollArea::vertical()
                     .id_salt(("dialog-list", self.scope))
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.scope == Scope::All && self.search.is_empty() {
-                            let archives = self
-                                .dialogs
-                                .iter()
-                                .filter(|d| d.archived)
-                                .collect::<Vec<_>>();
-                            let preview = archives
-                                .iter()
-                                .take(3)
-                                .map(|d| d.name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            if archive_row(
-                                ui,
-                                &self.icons,
-                                &preview,
-                                unread_badge(archives.into_iter()),
-                            )
-                            .clicked()
-                            {
-                                self.scope = Scope::Archive;
-                            }
-                        }
-                        let query = self.search.to_lowercase();
-                        let dialogs = sorted_dialogs(&self.dialogs, self.scope, &self.folders);
-                        let mut count = 0;
-                        for dialog in dialogs {
-                            if !query.is_empty() && !dialog.name.to_lowercase().contains(&query) {
-                                continue;
-                            }
-                            count += 1;
+                    .show_rows(ui, 62.0, dialogs.len(), |ui, range| {
+                        for dialog in &dialogs[range] {
+                            let texture = visible_avatar(
+                                &mut self.avatars,
+                                self.backend.as_ref(),
+                                context,
+                                dialog,
+                            );
                             let response = dialog_row(
                                 ui,
                                 &self.icons,
                                 dialog,
                                 self.selected == Some(dialog.id),
+                                texture,
                             );
                             if response.clicked() {
                                 selection = Some(dialog.id);
@@ -793,7 +883,6 @@ impl App {
                                     ui.label("Дождись завершения действия");
                                     return;
                                 }
-
                                 if ui
                                     .button(if dialog.archived {
                                         "Вернуть из архива"
@@ -839,42 +928,18 @@ impl App {
                                 }
                             });
                         }
-                        let done = match self.scope {
-                            Scope::All => self.dialogs_done[0],
-                            Scope::Archive => self.dialogs_done[1],
-                            Scope::Custom(_) => self.dialogs_done.iter().all(|d| *d),
-                        };
-                        if count == 0 {
-                            ui.add_space(28.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new(if !query.is_empty() {
-                                        "Ничего не найдено"
-                                    } else if done {
-                                        "Здесь пока нет чатов"
-                                    } else {
-                                        "Загрузка чатов…"
-                                    })
-                                    .color(MUTED),
-                                );
-                            });
-                        }
-                        if !done {
-                            ui.add_space(8.0);
-                            if ui
-                                .add_enabled(
-                                    self.busy == 0,
-                                    egui::Button::new("Загрузить ещё")
-                                        .frame(false)
-                                        .min_size(egui::vec2(ui.available_width(), 40.0)),
-                                )
-                                .clicked()
-                            {
-                                command = Some(Command::Dialogs);
-                            }
-                        }
                     });
             });
+        if let Some(scope) = chosen_scope
+            && self.scope != scope
+        {
+            self.scope = scope;
+            self.search.clear();
+            self.list_transition = Instant::now();
+        }
+        if let Some(folder) = edit {
+            self.folder_editor = Some(folder);
+        }
         if let Some(chat) = selection {
             self.open(chat, None);
         }
@@ -890,17 +955,22 @@ impl App {
         let Some(chat) = self.selected else {
             egui::CentralPanel::default().show(context, |ui| {
                 ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new("Выбери диалог слева").size(22.0).color(MUTED));
+                    ui.label(
+                        RichText::new("Выбери диалог слева")
+                            .size(22.0)
+                            .color(self.colors.secondary),
+                    );
                 });
             });
             return;
         };
+        self.contact_info(context);
         let mut archive_action = None;
         egui::TopBottomPanel::top("chat-header")
             .exact_height(54.0)
             .frame(
                 egui::Frame::new()
-                    .fill(PANEL)
+                    .fill(self.colors.panel)
                     .inner_margin(egui::Margin::symmetric(20, 6)),
             )
             .show(context, |ui| {
@@ -908,21 +978,28 @@ impl App {
                     let dialog = self.dialogs.iter().find(|d| d.id == chat);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(
-                            RichText::new(dialog.map_or("Диалог", |d| d.name.as_str()))
-                                .size(16.0)
-                                .strong(),
-                        );
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(dialog.map_or("Диалог", |d| d.name.as_str()))
+                                        .size(13.5)
+                                        .strong(),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Информация о чате")
+                            .clicked()
+                        {
+                            self.info_open = !self.info_open;
+                        }
                         ui.label(
                             RichText::new(if dialog.is_some_and(|d| d.archived) {
                                 "В архиве"
-                            } else if self.settings.ghost {
-                                "Ghost Mode"
                             } else {
-                                "Telegram"
+                                dialog.map_or("", |d| d.status.as_str())
                             })
                             .size(13.0)
-                            .color(MUTED),
+                            .color(self.colors.secondary),
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -934,6 +1011,10 @@ impl App {
                             egui::vec2(36.0, 40.0),
                         );
                         egui::Popup::menu(&more).show(|ui| {
+                            if ui.button("Информация о чате").clicked() {
+                                self.info_open = !self.info_open;
+                                ui.close();
+                            }
                             if self.busy != 0 {
                                 ui.label("Дождись завершения действия");
                                 return;
@@ -969,8 +1050,8 @@ impl App {
         egui::TopBottomPanel::bottom("composer")
             .frame(
                 egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(6, 5)),
+                    .fill(self.colors.composer)
+                    .inner_margin(egui::Margin::symmetric(6, 2)),
             )
             .show(context, |ui| {
                 let mut send = false;
@@ -990,7 +1071,7 @@ impl App {
                     let response = ui.add_sized(
                         [available, 36.0],
                         egui::TextEdit::multiline(&mut draft.text)
-                            .hint_text("Написать сообщение…")
+                            .hint_text("Сообщение…")
                             .desired_rows(1)
                             .char_limit(4096)
                             .frame(false)
@@ -1031,38 +1112,225 @@ impl App {
                     }
                 }
             });
-        egui::CentralPanel::default().frame(egui::Frame::central_panel(&context.style()).fill(Color32::from_rgb(15,25,35))).show(context,|ui| {
-            let mut older = None;
-            let mut edits = None;
-            egui::ScrollArea::vertical().id_salt(("history",chat,self.request)).stick_to_bottom(true).show(ui,|ui| {
-                if self.next_before.is_some() || self.busy > 0 {
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(self.busy == 0,egui::Button::new("Предыдущие сообщения").frame(false).small()).clicked() {older=self.next_before;}
-                        if ui.add_enabled(self.busy == 0,egui::Button::new("К последним").frame(false).small()).clicked() {older=Some(0);}
-                        if self.busy>0 {ui.spinner();}
-                    });
-                }
-                if self.messages.0.is_empty() && self.busy == 0 { ui.label("В этой части истории пока нет сохранённых сообщений"); }
-                for message in &self.messages.0 {
-                    ui.push_id(message.id,|ui| {
-                        let fill = if message.outgoing { ACTIVE } else { Color32::from_rgb(24,37,51) };
-                        ui.with_layout(egui::Layout::top_down(if message.outgoing {egui::Align::RIGHT} else {egui::Align::LEFT}),|ui| {
-                            egui::Frame::new().fill(fill).corner_radius(8).inner_margin(12).show(ui,|ui| {
-                                ui.set_max_width((ui.available_width()*0.85).clamp(180.0,740.0));
-                                ui.add(egui::Label::new(&message.text).wrap().selectable(true));
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(crate::chat_ui::display_time(message.timestamp)).small().color(MUTED));
-                                    if message.deleted { ui.label(RichText::new("Удалено · сохранено локально").small().color(Color32::from_rgb(240,159,143))); }
-                                    if message.edits > 0 && ui.small_button(format!("Правки: {}",message.edits)).clicked() { edits = Some(message.id); }
-                                });
+        let c = self.colors;
+        let progress = self
+            .appearance
+            .motion
+            .progress(self.chat_transition.elapsed());
+        if progress < 1.0 {
+            context.request_repaint();
+        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(c.history)
+                    .inner_margin(egui::Margin::symmetric(10, 8)),
+            )
+            .show(context, |ui| {
+                paint_wallpaper(ui, self.wallpaper.as_ref(), self.appearance.theme.tiled);
+                let mut older = None;
+                let mut edits = None;
+                let max_width = (ui.available_width() * 0.8).clamp(100.0, 520.0);
+                let available_height = ui.available_height();
+                let read_outbox = self
+                    .dialogs
+                    .iter()
+                    .find(|d| d.id == chat)
+                    .map_or(0, |d| d.read_outbox_max);
+                let jobs = self
+                    .messages
+                    .0
+                    .iter()
+                    .map(|message| {
+                        let mut job =
+                            crate::chat_ui::message_job(message, c, message.id <= read_outbox);
+                        job.wrap.max_width = max_width - 22.0;
+                        job
+                    })
+                    .collect::<Vec<_>>();
+                let height = jobs
+                    .iter()
+                    .map(|job| ui.painter().layout_job(job.clone()).size().y + 15.0)
+                    .sum::<f32>();
+                let mut last_side = None;
+                egui::ScrollArea::vertical()
+                    .id_salt(("history", chat, self.request))
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.set_opacity(progress);
+                        if self.next_before.is_some() || self.busy > 0 {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        self.busy == 0,
+                                        egui::Button::new("Предыдущие сообщения")
+                                            .frame(false)
+                                            .small(),
+                                    )
+                                    .clicked()
+                                {
+                                    older = self.next_before;
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.busy == 0,
+                                        egui::Button::new("К последним").frame(false).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    older = Some(0);
+                                }
+                                if self.busy > 0 {
+                                    ui.spinner();
+                                }
                             });
-                        });
+                        }
+                        if self.messages.0.is_empty() && self.busy == 0 {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        "В этой части истории пока нет сохранённых сообщений",
+                                    )
+                                    .color(c.secondary),
+                                );
+                            });
+                        }
+                        if height < available_height {
+                            ui.add_space((available_height - height - 12.0).max(0.0));
+                        }
+                        for (message, job) in self.messages.0.iter().zip(jobs) {
+                            if last_side.is_some_and(|side| side != message.outgoing) {
+                                ui.add_space(5.0);
+                            }
+                            last_side = Some(message.outgoing);
+                            ui.push_id(message.id, |ui| {
+                                ui.with_layout(
+                                    egui::Layout::top_down(if message.outgoing {
+                                        egui::Align::RIGHT
+                                    } else {
+                                        egui::Align::LEFT
+                                    }),
+                                    |ui| {
+                                        egui::Frame::new()
+                                            .fill(if message.outgoing { c.out_bg } else { c.in_bg })
+                                            .corner_radius(14)
+                                            .inner_margin(egui::Margin::symmetric(11, 6))
+                                            .show(ui, |ui| {
+                                                ui.set_max_width(max_width - 22.0);
+                                                ui.add(
+                                                    egui::Label::new(job).wrap().selectable(true),
+                                                );
+                                                if message.deleted {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Удалено · сохранено локально",
+                                                        )
+                                                        .small()
+                                                        .color(c.secondary),
+                                                    );
+                                                }
+                                                if message.edits > 0
+                                                    && ui
+                                                        .small_button(format!(
+                                                            "Правки: {}",
+                                                            message.edits
+                                                        ))
+                                                        .clicked()
+                                                {
+                                                    edits = Some(message.id);
+                                                }
+                                            });
+                                    },
+                                );
+                            });
+                        }
                     });
+                if let Some(before) = older {
+                    self.open(chat, if before == 0 { None } else { Some(before) });
+                }
+                if let Some(id) = edits {
+                    self.send(Command::Edits { chat, id });
                 }
             });
-            if let Some(before) = older { self.open(chat,if before == 0 {None} else {Some(before)}); }
-            if let Some(id) = edits { self.send(Command::Edits {chat,id}); }
-        });
+    }
+
+    fn contact_info(&mut self, context: &egui::Context) {
+        let Some(dialog) = self
+            .dialogs
+            .iter()
+            .find(|d| Some(d.id) == self.selected)
+            .cloned()
+        else {
+            return;
+        };
+        let c = self.colors;
+        let texture = if self.info_open {
+            visible_avatar(&mut self.avatars, self.backend.as_ref(), context, &dialog)
+        } else {
+            None
+        };
+        let mut close = false;
+        let mut contents = |ui: &mut egui::Ui| {
+            ui.set_min_width(260.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close |= ui
+                        .button("×")
+                        .on_hover_text("Закрыть информацию о чате")
+                        .clicked();
+                })
+            });
+            ui.add_space(12.0);
+            ui.vertical_centered(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(88.0), egui::Sense::hover());
+                crate::chat_ui::avatar(ui, &dialog, r.center(), 44.0, texture);
+                ui.add_space(12.0);
+                ui.label(RichText::new(&dialog.name).size(15.0).strong());
+                ui.label(RichText::new(&dialog.status).size(13.0).color(c.secondary));
+                ui.add_space(24.0);
+            });
+            ui.separator();
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(20, 16))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Уведомления").color(c.accent));
+                    ui.label(if dialog.muted {
+                        "Без звука"
+                    } else {
+                        "Включены"
+                    });
+                    ui.add_space(20.0);
+                    ui.label(RichText::new("Расположение").color(c.accent));
+                    ui.label(if dialog.archived {
+                        "В архиве"
+                    } else {
+                        "Все чаты"
+                    });
+                });
+        };
+        if context.content_rect().width() >= 1000.0 {
+            egui::SidePanel::right("contact-info")
+                .exact_width(294.0)
+                .resizable(false)
+                .frame(egui::Frame::new().fill(c.panel).inner_margin(12))
+                .show_animated(context, self.info_open, |ui| contents(ui));
+        } else if self.info_open {
+            let response = egui::Modal::new(egui::Id::new("contact-info-modal"))
+                .frame(
+                    egui::Frame::new()
+                        .fill(c.panel)
+                        .inner_margin(16)
+                        .corner_radius(8),
+                )
+                .show(context, |ui| contents(ui));
+            close |= response.should_close();
+        }
+        if close {
+            self.info_open = false;
+        }
     }
 
     fn new_folder(&mut self) {
@@ -1085,7 +1353,7 @@ impl App {
             let response = egui::Modal::new(egui::Id::new("folders-manager"))
                 .frame(
                     egui::Frame::new()
-                        .fill(PANEL)
+                        .fill(self.colors.panel)
                         .corner_radius(8)
                         .inner_margin(20),
                 )
@@ -1103,7 +1371,7 @@ impl App {
                     ui.label(
                         RichText::new("Папки синхронизируются с другими клиентами Telegram")
                             .size(14.0)
-                            .color(MUTED),
+                            .color(self.colors.secondary),
                     );
                     ui.add_space(16.0);
                     egui::ScrollArea::vertical()
@@ -1125,7 +1393,7 @@ impl App {
                     create = ui
                         .add_sized(
                             [ui.available_width(), 42.0],
-                            egui::Button::new("Создать папку").fill(ACTIVE),
+                            egui::Button::new("Создать папку").fill(self.colors.out_bg),
                         )
                         .clicked();
                     if ui
@@ -1155,24 +1423,24 @@ impl App {
         let mut keep = true;
         let mut save = false;
         let mut delete = false;
-        let response=egui::Modal::new(egui::Id::new("folder-editor")).frame(egui::Frame::new().fill(PANEL).corner_radius(8).inner_margin(20)).show(context,|ui| {
+        let response=egui::Modal::new(egui::Id::new("folder-editor")).frame(egui::Frame::new().fill(self.colors.panel).corner_radius(8).inner_margin(20)).show(context,|ui| {
             ui.set_width(400.0_f32.min(context.content_rect().width()-72.0));
             ui.horizontal(|ui| { ui.heading(if self.folders.iter().any(|f| f.id == folder.id) {"Изменить папку"} else {"Новая папка"}); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| { if ui.button("×").clicked() {keep=false;} }); });
             ui.add_space(12.0);
             let editable = folder.editable() && self.busy == 0;
             if !folder.editable() { ui.label("Общая папка: просмотр доступен, редактирование пока не перенесено"); }
             ui.add_enabled_ui(editable,|ui| {
-                ui.label(RichText::new("Название папки").color(ACCENT));
+                ui.label(RichText::new("Название папки").color(self.colors.accent));
                 ui.add(egui::TextEdit::singleline(&mut folder.title).char_limit(12).hint_text("Например, Работа").desired_width(f32::INFINITY));
             });
             ui.add_space(12.0);
             egui::ScrollArea::vertical().id_salt("folder-editor-content").max_height((context.content_rect().height()-260.0).max(100.0)).show(ui,|ui| {
                 ui.add_enabled_ui(editable,|ui| {
-                    ui.label(RichText::new("Включённые типы чатов").color(ACCENT));
+                    ui.label(RichText::new("Включённые типы чатов").color(self.colors.accent));
                     ui.horizontal_wrapped(|ui| { ui.checkbox(&mut folder.contacts,"Контакты"); ui.checkbox(&mut folder.non_contacts,"Не из контактов"); ui.checkbox(&mut folder.groups,"Группы"); ui.checkbox(&mut folder.broadcasts,"Каналы"); ui.checkbox(&mut folder.bots,"Боты"); });
-                    ui.add_space(8.0); ui.label(RichText::new("Исключить").color(ACCENT));
+                    ui.add_space(8.0); ui.label(RichText::new("Исключить").color(self.colors.accent));
                     ui.checkbox(&mut folder.exclude_muted,"Без уведомлений"); ui.checkbox(&mut folder.exclude_read,"Прочитанные"); ui.checkbox(&mut folder.exclude_archived,"Архивированные");
-                    ui.add_space(12.0); ui.label(RichText::new("Добавить отдельные чаты").color(ACCENT));
+                    ui.add_space(12.0); ui.label(RichText::new("Добавить отдельные чаты").color(self.colors.accent));
                     ui.add(egui::TextEdit::singleline(&mut self.folder_search).hint_text("Найти чат").char_limit(128).desired_width(f32::INFINITY));
                     let query=self.folder_search.to_lowercase();
                     for dialog in &self.dialogs {
@@ -1184,13 +1452,13 @@ impl App {
                             else { folder.pinned.retain(|id| *id != dialog.id); }
                         }
                     }
-                    if !self.dialogs_done.iter().all(|d| *d) { ui.label(RichText::new("В списке только загруженные чаты. Остальные участники существующей папки сохранятся").small().color(MUTED)); }
-                    if !folder.exclude.is_empty() { ui.label(RichText::new(format!("Явных исключений: {}. Убрать чат можно через его контекстное меню",folder.exclude.len())).small().color(MUTED)); }
+                    if !self.dialogs_done.iter().all(|d| *d) { ui.label(RichText::new("В списке только загруженные чаты. Остальные участники существующей папки сохранятся").small().color(self.colors.secondary)); }
+                    if !folder.exclude.is_empty() { ui.label(RichText::new(format!("Явных исключений: {}. Убрать чат можно через его контекстное меню",folder.exclude.len())).small().color(self.colors.secondary)); }
                 });
             });
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                save = ui.add_enabled(editable && !folder.title.trim().is_empty(),egui::Button::new("Сохранить").fill(ACTIVE)).clicked();
+                save = ui.add_enabled(editable && !folder.title.trim().is_empty(),egui::Button::new("Сохранить").fill(self.colors.out_bg)).clicked();
                 if self.folders.iter().any(|f| f.id == folder.id) { delete = ui.add_enabled(editable,egui::Button::new("Удалить папку").frame(false)).clicked(); }
                 if ui.button("Отмена").clicked() {keep=false;}
             });
@@ -1211,15 +1479,42 @@ impl App {
 
     fn settings(&mut self, context: &egui::Context) {
         let previous = self.settings;
+        let previous_motion = self.appearance.motion;
         let editable = self.busy == 0 && self.fatal.is_none() && self.profile.is_some();
         let actions = self.settings_panel.show(
             context,
             &mut self.settings,
+            &mut self.appearance,
             self.stage,
             editable,
-            &self.connection_route,
-            self.connection_error.as_deref(),
+            (&self.connection_route, self.connection_error.as_deref()),
         );
+        if self.appearance.motion != previous_motion {
+            let motion = self.appearance.motion;
+            self.appearance.motion = previous_motion;
+            self.change_appearance(None, Some(motion));
+        }
+        if let Some(preset) = actions.theme_preset {
+            self.change_appearance(
+                Some(match preset {
+                    1 => Theme::night(),
+                    2 => Theme::light(),
+                    _ => Theme::default(),
+                }),
+                None,
+            );
+        }
+        if actions.import_theme {
+            match ayulite_rust::theme::choose_theme_file()
+                .and_then(|path| path.map(|p| Theme::read(&p)).transpose())
+            {
+                Ok(Some(theme)) => {
+                    self.change_appearance(Some(theme), None);
+                }
+                Ok(None) => {}
+                Err(error) => self.status = format!("Не удалось загрузить тему: {error}"),
+            }
+        }
         if actions.close {
             self.settings_open = false;
         }
@@ -1260,6 +1555,37 @@ impl App {
                     self.settings = previous;
                     self.status = format!("Настройки не сохранены: {error}");
                 }
+            }
+        }
+    }
+
+    fn change_appearance(
+        &mut self,
+        theme: Option<Theme>,
+        motion: Option<ayulite_rust::theme::Motion>,
+    ) -> bool {
+        let appearance = Appearance {
+            theme: theme.unwrap_or_else(|| self.appearance.theme.clone()),
+            motion: motion.unwrap_or(self.appearance.motion),
+        };
+        let result = self
+            .profile
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("Профиль недоступен"))
+            .and_then(|p| appearance.save(&p.root));
+        match result {
+            Ok(()) => {
+                if self.appearance.theme != appearance.theme {
+                    self.wallpaper = load_wallpaper(&self.context, &appearance.theme);
+                }
+                self.appearance = appearance;
+                self.colors = Colors::new(&self.appearance.theme);
+                self.appearance.install(&self.context);
+                true
+            }
+            Err(error) => {
+                self.status = format!("Оформление не сохранено: {error}");
+                false
             }
         }
     }
@@ -1386,7 +1712,82 @@ impl App {
                 edits: 0,
             },
         ];
+        for dialog in &mut self.dialogs {
+            dialog.status = if dialog.id == 1 {
+                "группа"
+            } else {
+                "был(а) недавно"
+            }
+            .into();
+            dialog.read_outbox_max = 2;
+            if dialog.id == 4 {
+                dialog.saved_messages = true;
+                continue;
+            }
+            dialog.photo_id = Some(dialog.id * 100);
+            let id = dialog.id as u8;
+            let image = image::RgbImage::from_fn(96, 96, |x, y| {
+                let (x, y) = (x as i32, y as i32);
+                let pixel = if (x - 48).pow(2) + (y - 82).pow(2) < 900 {
+                    [35 + id * 13, 55, 80 + id * 9]
+                } else if (x - 48).pow(2) + (y - 37).pow(2) < 310 {
+                    [228, 181 - id * 3, 146]
+                } else if (x - 48).pow(2) + (y - 29).pow(2) < 360 {
+                    [60, 43 + id * 4, 35]
+                } else {
+                    [100 + id * 13, (120 + y / 3) as u8, 160 - id * 9]
+                };
+                image::Rgb(pixel)
+            });
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(image)
+                .write_to(&mut bytes, image::ImageFormat::Jpeg)
+                .unwrap();
+            self.avatars.finish(
+                &self.context,
+                (dialog.id, dialog.id * 100),
+                dialog.photo_id,
+                Some(bytes.into_inner()),
+                Instant::now(),
+            );
+        }
+        if let Ok(theme) = std::env::var("AYULITE_PREVIEW_THEME") {
+            self.appearance.theme = match theme.as_str() {
+                "light" => Theme::light(),
+                "night" => Theme::night(),
+                "tiled" => {
+                    let mut theme = Theme::night();
+                    theme.name = "Морская тема".into();
+                    theme.palette.insert("msgOutBg".into(), [86, 125, 136, 255]);
+                    let image = image::RgbImage::from_fn(48, 48, |x, y| {
+                        image::Rgb(if (x / 12 + y / 12) % 2 == 0 {
+                            [25, 42, 50]
+                        } else {
+                            [28, 46, 54]
+                        })
+                    });
+                    let mut data = std::io::Cursor::new(Vec::new());
+                    image::DynamicImage::ImageRgb8(image)
+                        .write_to(&mut data, image::ImageFormat::Png)
+                        .unwrap();
+                    theme.wallpaper = data.into_inner();
+                    theme.tiled = true;
+                    theme
+                }
+                _ => Theme::default(),
+            };
+            self.appearance.install(&self.context);
+            self.colors = Colors::new(&self.appearance.theme);
+            self.wallpaper = load_wallpaper(&self.context, &self.appearance.theme);
+        }
         match screen.as_str() {
+            "appearance" => {
+                self.settings_open = true;
+                self.settings_panel.page = crate::settings::Page::Appearance;
+            }
+            "info" => {
+                self.info_open = true;
+            }
             "archive" => {
                 self.scope = Scope::Archive;
                 self.selected = Some(5);
@@ -1439,7 +1840,10 @@ impl App {
                 .expect("Preview PNG output");
             context.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
-            if !self.preview_requested && context.cumulative_pass_nr() >= 4 {
+            if !self.preview_requested
+                && context.cumulative_pass_nr() >= 4
+                && self.started.elapsed() >= Duration::from_millis(500)
+            {
                 self.preview_requested = true;
                 context.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             }
@@ -1463,7 +1867,7 @@ impl App {
         }
         if !self.status.is_empty() {
             egui::TopBottomPanel::bottom("status")
-                .frame(egui::Frame::new().fill(RAIL).inner_margin(8))
+                .frame(egui::Frame::new().fill(self.colors.history).inner_margin(8))
                 .show(context, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
@@ -1480,7 +1884,7 @@ impl App {
         if self.stage != Stage::Ready {
             egui::TopBottomPanel::top("intro-top")
                 .exact_height(40.0)
-                .frame(egui::Frame::new().fill(PANEL))
+                .frame(egui::Frame::new().fill(self.colors.panel))
                 .show(context, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_button(
@@ -1525,7 +1929,7 @@ impl App {
                                     "Предыдущие версии, сохранённые этим клиентом (до 100)",
                                 )
                                 .small()
-                                .color(MUTED),
+                                .color(self.colors.secondary),
                             );
                             for (index, text) in versions.iter().enumerate() {
                                 ui.separator();
@@ -1560,6 +1964,76 @@ impl Drop for App {
     }
 }
 
+fn load_wallpaper(context: &egui::Context, theme: &Theme) -> Option<egui::TextureHandle> {
+    if theme.wallpaper.is_empty() {
+        return None;
+    }
+    let image = ayulite_rust::theme::decode_image(&theme.wallpaper, 2048).ok()?;
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    );
+    Some(context.load_texture(
+        "chat-wallpaper",
+        image,
+        egui::TextureOptions {
+            wrap_mode: egui::TextureWrapMode::Repeat,
+            ..egui::TextureOptions::LINEAR
+        },
+    ))
+}
+
+fn paint_wallpaper(ui: &egui::Ui, texture: Option<&egui::TextureHandle>, tiled: bool) {
+    let Some(texture) = texture else {
+        return;
+    };
+    let r = ui.clip_rect();
+    let source = texture.size_vec2();
+    let uv = if tiled {
+        egui::Rect::from_min_max(
+            egui::Pos2::ZERO,
+            egui::pos2(r.width() / source.x, r.height() / source.y),
+        )
+    } else {
+        let scale = (r.width() / source.x).max(r.height() / source.y);
+        let size = egui::vec2(
+            r.width() / (source.x * scale),
+            r.height() / (source.y * scale),
+        );
+        egui::Rect::from_center_size(egui::pos2(0.5, 0.5), size)
+    };
+    ui.painter().image(texture.id(), r, uv, Color32::WHITE);
+}
+
+fn visible_avatar(
+    cache: &mut AvatarCache,
+    backend: Option<&Backend>,
+    context: &egui::Context,
+    dialog: &Dialog,
+) -> Option<egui::TextureId> {
+    let photo = dialog.photo_id?;
+    let key = (dialog.id, photo);
+    let now = Instant::now();
+    let texture = cache.get(key, now);
+    if texture.is_none()
+        && let Some(backend) = backend
+        && cache.request(key, now)
+        && backend
+            .commands
+            .try_send(Command::Avatar {
+                chat: dialog.id,
+                photo,
+            })
+            .is_err()
+    {
+        cache.finish(context, key, Some(photo), None, now);
+    }
+    if let Some(delay) = cache.retry_after(key, now) {
+        context.request_repaint_after(delay);
+    }
+    texture
+}
+
 fn merge_dialogs(dialogs: &mut Vec<Dialog>, items: Vec<Dialog>) {
     for dialog in items {
         if let Some(existing) = dialogs.iter_mut().find(|d| d.id == dialog.id) {
@@ -1573,6 +2047,134 @@ fn merge_dialogs(dialogs: &mut Vec<Dialog>, items: Vec<Dialog>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_avatar_cannot_expand_or_clip_the_chat_list_header() {
+        let context = egui::Context::default();
+        let mut app = App::new(
+            &context,
+            PathBuf::new(),
+            Instant::now(),
+            None,
+            Some("fixture".into()),
+        );
+        app.fatal = None;
+        app.stage = Stage::Ready;
+        app.dialogs_done = [true, true];
+        app.dialogs = vec![Dialog {
+            id: 1,
+            name: "Saved messages".into(),
+            saved_messages: true,
+            ..Default::default()
+        }];
+        for _ in 0..5 {
+            let _ = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(760.0, 540.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.render(ctx),
+            );
+        }
+        let panel =
+            egui::containers::panel::PanelState::load(&context, egui::Id::new("dialogs")).unwrap();
+        assert!(
+            panel.rect.width() <= 342.0,
+            "chat list expanded to {}",
+            panel.rect.width()
+        );
+    }
+
+    #[test]
+    fn failed_appearance_save_keeps_theme_motion_and_privacy_unchanged() {
+        let context = egui::Context::default();
+        let mut app = App::new(
+            &context,
+            PathBuf::new(),
+            Instant::now(),
+            None,
+            Some("fixture".into()),
+        );
+        let root = std::env::temp_dir().join(format!(
+            "ayulite-appearance-failure-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        app.profile = Some(Profile::open(&root).unwrap());
+        std::fs::create_dir(root.join("appearance.dat")).unwrap();
+        std::fs::write(root.join("appearance.dat/keep.txt"), b"PUBLIC-FIXTURE").unwrap();
+        let before = app.appearance.clone();
+        let privacy = app.settings;
+        assert!(
+            !app.change_appearance(Some(Theme::light()), Some(ayulite_rust::theme::Motion::Off))
+        );
+        assert!(app.appearance == before && app.settings == privacy);
+        assert_eq!(
+            std::fs::read(root.join("appearance.dat/keep.txt")).unwrap(),
+            b"PUBLIC-FIXTURE"
+        );
+        assert!(!app.status.is_empty());
+    }
+
+    #[test]
+    fn contact_avatar_stays_at_the_top_of_the_visible_info_panel() {
+        fn avatars(shape: &egui::Shape, ys: &mut Vec<f32>) {
+            match shape {
+                egui::Shape::Circle(c) if (c.radius - 44.0).abs() < 0.1 => ys.push(c.center.y),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        avatars(shape, ys);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let context = egui::Context::default();
+        let mut app = App::new(
+            &context,
+            PathBuf::new(),
+            Instant::now(),
+            None,
+            Some("fixture".into()),
+        );
+        app.fatal = None;
+        app.stage = Stage::Ready;
+        app.selected = Some(1);
+        app.info_open = true;
+        app.appearance.motion = ayulite_rust::theme::Motion::Off;
+        app.appearance.install(&context);
+        app.dialogs = vec![Dialog {
+            id: 1,
+            name: "Public contact".into(),
+            ..Default::default()
+        }];
+        let mut ys = Vec::new();
+        for _ in 0..3 {
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100.0, 760.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.render(ctx),
+            );
+            for shape in output.shapes {
+                avatars(&shape.shape, &mut ys);
+            }
+        }
+        assert!(
+            ys.iter().any(|y| (50.0..250.0).contains(y)),
+            "avatar centers: {ys:?}"
+        );
+    }
     #[test]
     fn automatic_folder_snapshot_is_not_a_save_acknowledgement() {
         let context = egui::Context::default();
@@ -1807,6 +2409,7 @@ mod tests {
                     crate::settings::Page::Advanced,
                     crate::settings::Page::Connection,
                     crate::settings::Page::About,
+                    crate::settings::Page::Appearance,
                 ] {
                     app.settings_panel.page = page;
                     let output = context.run(

@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod avatars;
 pub mod backend;
 pub mod folders;
 pub mod model;
@@ -8,3 +9,4 @@ pub mod profile;
 pub mod protect;
 pub mod qr;
 pub mod session;
+pub mod theme;

@@ -28,6 +28,10 @@ pub struct Dialog {
     pub archived: bool,
     pub kind: DialogKind,
     pub contact: bool,
+    pub photo_id: Option<i64>,
+    pub saved_messages: bool,
+    pub status: String,
+    pub read_outbox_max: i32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -316,6 +320,32 @@ impl Dialog {
 
     fn update_peer(&mut self, peer: &Peer) {
         self.name = peer.name().unwrap_or("Удалённый аккаунт").to_owned();
+        self.photo_id = match peer {
+            Peer::User(u) => u.photo().map(|p| p.photo_id),
+            Peer::Group(g) => g.photo().map(|p| p.photo_id),
+            Peer::Channel(c) => c.photo().map(|p| p.photo_id),
+            Peer::Community(c) => c.photo().map(|p| p.photo_id),
+        };
+        self.saved_messages = matches!(peer,Peer::User(u) if u.is_self());
+        self.status = match peer {
+            Peer::User(u) if u.is_self() => "Сообщения для себя".into(),
+            Peer::User(u) if u.is_bot() => "бот".into(),
+            Peer::User(u) => match u.status() {
+                tl::enums::UserStatus::Online(_) => "в сети",
+                tl::enums::UserStatus::Recently(_) => "был(а) недавно",
+                tl::enums::UserStatus::LastWeek(_) => "был(а) на этой неделе",
+                tl::enums::UserStatus::LastMonth(_) => "был(а) в этом месяце",
+                tl::enums::UserStatus::Offline(_) => "не в сети",
+                _ => "был(а) давно",
+            }
+            .into(),
+            Peer::Group(_) => "группа".into(),
+            Peer::Channel(_) => "канал".into(),
+            Peer::Community(_) => "сообщество".into(),
+        };
+        if self.saved_messages {
+            self.name = "Избранное".into();
+        }
         self.kind = match peer {
             Peer::User(user) => {
                 self.contact = user.contact();
@@ -343,6 +373,7 @@ impl Dialog {
             tl::enums::Dialog::Folder(_) => return false,
         };
         self.unread = d.unread_count.max(0) as u32;
+        self.read_outbox_max = d.read_outbox_max_id;
         self.unread_mark = d.unread_mark;
         self.mentions = d.unread_mentions_count.max(0) as u32;
         self.pinned = d.pinned;
@@ -581,7 +612,11 @@ pub fn metadata_change(update: &tl::enums::Update) -> MetadataChange {
                 .collect(),
         ),
         U::ReadHistoryInbox(u) => MetadataChange::Peers(peer(&u.peer)),
+        U::ReadHistoryOutbox(u) => MetadataChange::Peers(peer(&u.peer)),
         U::ReadChannelInbox(u) => MetadataChange::Peers(vec![
+            PeerId::channel_unchecked(u.channel_id).bot_api_dialog_id_unchecked(),
+        ]),
+        U::ReadChannelOutbox(u) => MetadataChange::Peers(vec![
             PeerId::channel_unchecked(u.channel_id).bot_api_dialog_id_unchecked(),
         ]),
         U::ReadMessagesContents(_) | U::DeleteMessages(_) => MetadataChange::All,
@@ -594,6 +629,7 @@ pub fn metadata_change(update: &tl::enums::Update) -> MetadataChange {
         U::DialogUnreadMark(u) => dialog_peer(&u.peer),
         U::DialogPinned(_) | U::PinnedDialogs(_) => MetadataChange::All,
         U::UserName(u) => MetadataChange::Peers(vec![u.user_id]),
+        U::UserStatus(u) => MetadataChange::Peers(vec![u.user_id]),
         U::User(_) | U::Channel(_) | U::ContactsReset => MetadataChange::All,
         _ => MetadataChange::None,
     }
@@ -602,6 +638,33 @@ pub fn metadata_change(update: &tl::enums::Update) -> MetadataChange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recipient_read_updates_refresh_outbox_checkmarks_in_users_and_channels() {
+        for (update, expected) in [
+            (
+                tl::enums::Update::ReadHistoryOutbox(tl::types::UpdateReadHistoryOutbox {
+                    peer: tl::types::PeerUser { user_id: 42 }.into(),
+                    max_id: 99,
+                    pts: 5,
+                    pts_count: 1,
+                }),
+                42,
+            ),
+            (
+                tl::enums::Update::ReadChannelOutbox(tl::types::UpdateReadChannelOutbox {
+                    channel_id: 42,
+                    max_id: 99,
+                }),
+                -1_000_000_000_042,
+            ),
+        ] {
+            assert_eq!(
+                metadata_change(&update),
+                MetadataChange::Peers(vec![expected])
+            );
+        }
+    }
 
     #[test]
     fn explicit_peers_override_flags_but_exclusion_wins() {

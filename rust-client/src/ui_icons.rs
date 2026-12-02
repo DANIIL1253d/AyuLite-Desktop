@@ -4,9 +4,6 @@ use eframe::egui::{self, Color32, Rect, TextureHandle};
 #[repr(usize)]
 pub enum Icon {
     Menu,
-    All,
-    Folder,
-    Work,
     Groups,
     Channels,
     Archive,
@@ -21,11 +18,8 @@ pub enum Icon {
     Emoji,
 }
 
-const FILES: [(&str, &[u8]); 16] = [
+const FILES: [(&str, &[u8]); 13] = [
     ("menu", include_bytes!("../assets/chat/menu.png")),
-    ("all", include_bytes!("../assets/chat/all.png")),
-    ("folder", include_bytes!("../assets/chat/folder.png")),
-    ("work", include_bytes!("../assets/chat/work.png")),
     ("groups", include_bytes!("../assets/chat/groups.png")),
     ("channels", include_bytes!("../assets/chat/channels.png")),
     ("archive", include_bytes!("../assets/chat/archive.png")),

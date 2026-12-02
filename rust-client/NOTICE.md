@@ -42,3 +42,8 @@ Chat layout measurements and the Night palette follow the same pinned source:
 Interface polish used the Unslop guidelines by Damir Sokolovsky (@heydamir),
 licensed CC BY 4.0: https://heydamir.design/unslop
 https://creativecommons.org/licenses/by/4.0/
+
+Bundled `assets/themes/night.tdesktop-theme` comes from the same AyuGram revision.
+`assets/themes/default.tdesktop-palette` is the unmodified Desktop App Toolkit
+`Telegram/lib_ui/ui/colors.palette` at that revision. Its original notice and
+legal reference are retained. Upstream: https://github.com/desktop-app/lib_ui
