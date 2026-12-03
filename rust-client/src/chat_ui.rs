@@ -12,6 +12,30 @@ pub fn display_time(timestamp: i64) -> String {
     format!("{:02}:{:02} UTC", seconds / 3600, (seconds / 60) % 60)
 }
 
+pub fn display_date(timestamp: i64) -> String {
+    #[cfg(windows)]
+    if let Some(time) = local_time(timestamp) {
+        const MONTHS: [&str; 12] = [
+            "января",
+            "февраля",
+            "марта",
+            "апреля",
+            "мая",
+            "июня",
+            "июля",
+            "августа",
+            "сентября",
+            "октября",
+            "ноября",
+            "декабря",
+        ];
+        if let Some(month) = MONTHS.get(time.wMonth.saturating_sub(1) as usize) {
+            return format!("{} {} {}", time.wDay, month, time.wYear);
+        }
+    }
+    format!("День {}", timestamp.div_euclid(86400))
+}
+
 #[cfg(windows)]
 fn local_time(timestamp: i64) -> Option<windows_sys::Win32::Foundation::SYSTEMTIME> {
     use windows_sys::Win32::{
@@ -407,14 +431,15 @@ pub fn archive_row(
     response
 }
 
-pub fn message_job(
+pub fn message_job_with_text(
     message: &ayulite_rust::model::Message,
     c: ayulite_rust::theme::Colors,
     read: bool,
+    body: &str,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.append(
-        &message.text,
+        body,
         0.0,
         egui::TextFormat {
             font_id: egui::FontId::proportional(14.0),

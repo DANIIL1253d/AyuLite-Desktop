@@ -12,7 +12,7 @@ class ReleaseChecks(unittest.TestCase):
     def test_only_project_sources_can_enter_the_archive(self):
         for name in ['src/app.rs', 'assets/icon.png', 'vendor/grammers-client/src/lib.rs',
                      '.github/workflows/windows-release.yml', 'scripts/package-release.py',
-                     'scripts/licenses/egui-MIT.txt', 'docs/changes-0.1.4.md']:
+                     'scripts/licenses/egui-MIT.txt', 'docs/changes-0.1.4.md', 'docs/changes-0.1.5.md', 'assets/emoji.zip', 'assets/emoji-LICENSE-GRAPHICS']:
             self.assertTrue(release.source_allowed(name), name)
         for name in ['profile/session.dat', 'src/profile/session.rs', 'src/appearance.dat',
                      'target/release/client.exe', 'tdata/key_data', 'src/cache.sqlite3',

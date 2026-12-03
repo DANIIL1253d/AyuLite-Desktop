@@ -2,6 +2,7 @@ pub mod archive;
 pub mod avatars;
 pub mod backend;
 pub mod folders;
+pub mod media;
 pub mod model;
 pub mod network;
 pub mod policy;

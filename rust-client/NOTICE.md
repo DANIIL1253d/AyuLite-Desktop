@@ -49,3 +49,8 @@ Bundled `assets/themes/night.tdesktop-theme` comes from the same AyuGram revisio
 legal reference are retained. Upstream: https://github.com/desktop-app/lib_ui
 
 Full upstream license texts used by the Windows release packager are retained in scripts/licenses. They supplement published crates that omit standalone license files.
+
+Color emoji in the picker are Twemoji graphics by Twitter, Inc. and other contributors,
+CC BY 4.0. Source: https://github.com/jdecked/twemoji/tree/b6b55fef1e8636b540a6d016a4729ca8cdf2e60b
+64 original PNG files are unchanged and bundled in assets/emoji.zip. The full graphics
+license is in assets/emoji-LICENSE-GRAPHICS and ships in licenses/twemoji/ in releases.

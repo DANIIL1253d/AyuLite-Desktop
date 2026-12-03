@@ -66,7 +66,12 @@ jobs:
           $assets = @("$out/AyuLiteRust.exe", "$out/AyuLite-$($checks.version)-Windows-x64.zip", "$out/AyuLite-$($checks.version)-source.zip", "$out/SHA256SUMS.txt", "$out/package-checks.json")
           gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>$null
           if ($LASTEXITCODE -eq 0) { throw 'Tag already exists; refusing to publish different source' }
-          gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --draft --prerelease --title "AyuLite $($checks.version) Preview" --notes-file "docs/changes-$($checks.version).md"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY --json id 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'Release already exists; refusing to create another draft' }
+          # A draft alone does not create its tag; pin the source before uploading assets.
+          gh api "repos/$env:GITHUB_REPOSITORY/git/refs" --method POST -f "ref=refs/tags/$tag" -f "sha=$env:GITHUB_SHA" --silent
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --verify-tag --draft --prerelease --title "AyuLite $($checks.version) Preview" --notes-file "docs/changes-$($checks.version).md"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           gh release download $tag --repo $env:GITHUB_REPOSITORY --dir target/release-download-check
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

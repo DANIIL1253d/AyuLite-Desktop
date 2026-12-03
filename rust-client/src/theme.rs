@@ -274,8 +274,8 @@ impl Theme {
         Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
     }
 }
-impl Default for Theme {
-    fn default() -> Self {
+impl Theme {
+    pub fn graphite() -> Self {
         let mut theme = Self::night();
         theme.name = "Графит".into();
         theme.wallpaper.clear();
@@ -314,6 +314,12 @@ impl Default for Theme {
             theme.palette.insert(key.into(), rgba);
         }
         theme
+    }
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self::night()
     }
 }
 

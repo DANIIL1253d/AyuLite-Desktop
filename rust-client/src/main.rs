@@ -2,6 +2,8 @@
 
 mod app;
 mod chat_ui;
+mod media_ui;
+mod native_media;
 mod settings;
 mod ui_icons;
 use std::{

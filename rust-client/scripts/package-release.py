@@ -13,7 +13,7 @@ import zipfile
 
 root = Path(__file__).resolve().parents[1]
 version = tomllib.loads((root / 'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
-portable_docs = ['features.md', 'performance.md', 'changes-0.1.1.md', 'changes-0.1.2.md', 'changes-0.1.3.md', 'changes-0.1.4.md']
+portable_docs = ['features.md', 'performance.md', 'changes-0.1.1.md', 'changes-0.1.2.md', 'changes-0.1.3.md', 'changes-0.1.4.md', 'changes-0.1.5.md']
 upstream_licenses = ['accesskit-MIT.txt', 'clipboard-win-BSL.txt', 'egui-MIT.txt', 'gl-rs-APACHE.txt', 'profiling-MIT.txt']
 registry_roots = list((Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')) / 'registry/src').glob('*'))
 registry = next((p for p in registry_roots if (p / 'egui-0.33.3').is_dir()), Path('/nonexistent'))
@@ -60,7 +60,7 @@ def source_allowed(name):
     if len(parts) == 2 and parts[0] == 'docs':
         return parts[1] in {'benchmark.json', 'design.md', 'plan.md', *portable_docs}
     if parts[0] == 'assets':
-        return name in {'assets/icon.ico', 'assets/icon.png', 'assets/themes/default.tdesktop-palette', 'assets/themes/night.tdesktop-theme'} or (len(parts) == 3 and parts[1] in {'chat', 'settings'} and path.suffix == '.png')
+        return name in {'assets/icon.ico', 'assets/icon.png', 'assets/emoji.zip', 'assets/emoji-LICENSE-GRAPHICS', 'assets/themes/default.tdesktop-palette', 'assets/themes/night.tdesktop-theme'} or (len(parts) == 3 and parts[1] in {'chat', 'settings'} and path.suffix == '.png')
     if len(parts) >= 3 and parts[:2] in {('vendor', 'grammers-client'), ('vendor', 'grammers-mtsender')}:
         return ((len(parts) == 3 and parts[2] in {'.cargo-ok', '.cargo_vcs_info.json', 'Cargo.toml', 'Cargo.toml.orig', 'Cargo.lock', 'DEPS.md', 'LICENSE-APACHE', 'LICENSE-MIT', 'README.md'})
                 or (len(parts) >= 4 and parts[2] in {'src', 'examples', 'tests'} and path.suffix == '.rs')
@@ -116,6 +116,12 @@ def licenses():
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
         notes.append('')
+    emoji_license=stage/'licenses/twemoji/LICENSE-GRAPHICS'
+    emoji_license.parent.mkdir(parents=True,exist_ok=True)
+    shutil.copyfile(root/'assets/emoji-LICENSE-GRAPHICS',emoji_license)
+    notes += ['Twemoji graphics: Twitter, Inc. and other contributors. CC BY 4.0.',
+              'https://github.com/jdecked/twemoji/tree/b6b55fef1e8636b540a6d016a4729ca8cdf2e60b',
+              '64 original PNG files are unchanged; distributed together in assets/emoji.zip.', '']
     (stage / 'THIRD_PARTY_NOTICES.txt').write_text('\n'.join(notes), encoding='utf-8')
     assert not missing, f'Unresolved license files: {missing}'
     return len(packages)-1

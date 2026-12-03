@@ -1,9 +1,13 @@
 use crate::chat_ui::{archive_row, dialog_row, folder_tab, icon_button, paint_qr, unread_badge};
+use crate::media_ui::{
+    CatalogState, Picker, PickerAction, TextureCache, TextureKey, Viewer, ViewerAction,
+};
 use crate::ui_icons::{Icon, Icons};
 use ayulite_rust::{
     avatars::Cache as AvatarCache,
-    backend::{Backend, Command, Dialog, Event, Stage},
+    backend::{Backend, Command, Dialog, Event, MediaOrigin, Stage},
     folders::{ChatFolder, Scope, sorted_dialogs},
+    media::{CatalogKind, MediaItem, StickerSetInfo},
     model::{Draft, MessageWindow},
     policy::Settings,
     profile::Profile,
@@ -12,13 +16,25 @@ use ayulite_rust::{
 };
 use eframe::egui::{self, Color32, RichText};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
 
 pub struct App {
+    media_items: HashMap<i32, MediaItem>,
+    media_textures: TextureCache,
+    media_catalogs: HashMap<CatalogKind, CatalogState>,
+    sticker_sets: Vec<StickerSetInfo>,
+    sets_requested: bool,
+    picker: Picker,
+    viewer: Viewer,
+    viewer_origin: Option<MediaOrigin>,
+    revealed_spoilers: HashSet<i64>,
+    playback: Option<u64>,
+    playback_files: crate::native_media::Files,
+    ime_active: bool,
     context: egui::Context,
     appearance: Appearance,
     colors: Colors,
@@ -32,6 +48,7 @@ pub struct App {
     settings: Settings,
     stage: Stage,
     status: String,
+    chat_sync_error: Option<String>,
     fatal: Option<String>,
     busy: usize,
     login: bool,
@@ -163,6 +180,18 @@ impl App {
         };
         #[allow(unused_mut)]
         let mut app = Self {
+            media_items: HashMap::new(),
+            media_textures: TextureCache::default(),
+            media_catalogs: HashMap::new(),
+            sticker_sets: Vec::new(),
+            sets_requested: false,
+            picker: Picker::default(),
+            viewer: Viewer::default(),
+            viewer_origin: None,
+            revealed_spoilers: HashSet::new(),
+            playback: None,
+            playback_files: crate::native_media::Files::default(),
+            ime_active: false,
             context: context.clone(),
             appearance,
             colors,
@@ -176,6 +205,7 @@ impl App {
             settings,
             stage: Stage::Connecting,
             status,
+            chat_sync_error: None,
             fatal,
             busy: 0,
             login: false,
@@ -232,13 +262,165 @@ impl App {
         false
     }
 
+    fn background(&self, command: Command) -> bool {
+        self.backend
+            .as_ref()
+            .is_some_and(|backend| backend.commands.try_send(command).is_ok())
+    }
+
+    fn chat_shortcuts_allowed(&self, context: &egui::Context) -> bool {
+        !self.settings_open
+            && !self.folders_open
+            && self.folder_editor.is_none()
+            && self.versions.is_none()
+            && self.viewer.item.is_none()
+            && !self.picker.open
+            && !self.ime_active
+            && !(self.info_open && context.content_rect().width() < 1000.0)
+            && !egui::Popup::is_any_open(context)
+            && !context.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Ime(_)))
+            })
+    }
+
+    fn request_media(&mut self, origin: MediaOrigin, item: &MediaItem, token: u64, full: bool) {
+        if !self.background(Command::MediaImage {
+            origin,
+            token,
+            full,
+        }) {
+            let key = if full {
+                TextureKey::full(item)
+            } else {
+                TextureKey::thumbnail(item)
+            };
+            self.media_textures
+                .finish(&self.context, key, token, None, Instant::now());
+        }
+    }
+
+    fn picker_action(&mut self, chat: i64, action: PickerAction) {
+        match action {
+            PickerAction::InsertEmoji(emoji) => {
+                use egui::{
+                    TextBuffer,
+                    text::{CCursor, CCursorRange},
+                };
+                let id = egui::Id::new(("composer-input", chat));
+                let mut state = egui::TextEdit::load_state(&self.context, id).unwrap_or_default();
+                let draft = self.drafts.entry(chat).or_default();
+                let count = draft.text.chars().count();
+                let range = state
+                    .cursor
+                    .char_range()
+                    .map(|r| r.as_sorted_char_range())
+                    .unwrap_or(count..count);
+                let range = range.start.min(count)..range.end.min(count);
+                if count - range.len() + emoji.chars().count() <= 4096 {
+                    draft.text.delete_char_range(range.clone());
+                    draft.text.insert_text(emoji, range.start);
+                    state
+                        .cursor
+                        .set_char_range(Some(CCursorRange::one(CCursor::new(
+                            range.start + emoji.chars().count(),
+                        ))));
+                    state.store(&self.context, id);
+                }
+            }
+            PickerAction::Load(kind) => {
+                let state = if self.background(Command::MediaCatalog(kind)) {
+                    CatalogState::Loading
+                } else {
+                    CatalogState::Failed("Нет соединения. Повторите загрузку".into())
+                };
+                self.media_catalogs.insert(kind, state);
+            }
+            PickerAction::RefreshSets => {
+                self.sets_requested = self.background(Command::StickerSets);
+            }
+            PickerAction::Thumbnail { item, nonce } => self.request_media(
+                MediaOrigin::Catalog {
+                    kind: self.picker.catalog,
+                    id: item.id,
+                },
+                &item,
+                nonce,
+                false,
+            ),
+            PickerAction::Send { catalog, id } => {
+                if self.busy == 0
+                    && self.send(Command::SendMedia {
+                        chat,
+                        origin: MediaOrigin::Catalog { kind: catalog, id },
+                    })
+                {
+                    self.picker.open = false;
+                }
+            }
+        }
+    }
+
+    fn media_viewer(&mut self, context: &egui::Context) {
+        for action in self.viewer.show(context, &mut self.media_textures) {
+            match action {
+                ViewerAction::Load { item, nonce } => {
+                    if let Some(origin) = self.viewer_origin {
+                        self.request_media(origin, &item, nonce, true);
+                    }
+                }
+                ViewerAction::OpenExternal(item) => {
+                    if self.playback.is_some() {
+                        continue;
+                    }
+                    if let (Some(origin), Some(extension)) =
+                        (self.viewer_origin, item.playback_extension())
+                    {
+                        match self.playback_files.allocate(extension) {
+                            Ok(path) => {
+                                self.nonce = self.nonce.wrapping_add(1);
+                                let token = self.nonce;
+                                if self.background(Command::PlayMedia {
+                                    origin,
+                                    token,
+                                    path,
+                                }) {
+                                    self.playback = Some(token);
+                                    self.status =
+                                        "Загрузка медиа для проигрывателя Windows…".into();
+                                }
+                            }
+                            Err(error) => self.status = error.to_string(),
+                        }
+                    }
+                }
+            }
+        }
+        if self.viewer.item.is_none() {
+            self.viewer_origin = None;
+        }
+    }
+
     fn set_stage(&mut self, stage: Stage) {
         self.stage = stage;
         self.status.clear();
+        self.chat_sync_error = None;
         if stage != Stage::Phone {
             self.cancel_qr();
         }
         if stage == Stage::Connecting {
+            self.media_items.clear();
+            self.media_textures.clear();
+            self.media_catalogs.clear();
+            self.sticker_sets.clear();
+            self.sets_requested = false;
+            self.picker.open = false;
+            self.viewer.item = None;
+            self.viewer_origin = None;
+            self.playback = None;
+            self.revealed_spoilers.clear();
             self.secret.zeroize();
             self.login = false;
             self.dialogs.clear();
@@ -275,6 +457,62 @@ impl App {
 
     fn handle_event(&mut self, event: Event) {
         match event {
+            Event::ChatSync(error) => self.chat_sync_error = error,
+            Event::MessageMedia {
+                chat,
+                request,
+                items,
+            } => {
+                if self.selected == Some(chat) && self.request == request {
+                    self.media_items = items
+                        .into_iter()
+                        .take(ayulite_rust::model::MESSAGE_WINDOW)
+                        .collect();
+                }
+            }
+            Event::MediaImage {
+                item,
+                token,
+                full,
+                image,
+            } => {
+                let key = if full {
+                    TextureKey::full(&item)
+                } else {
+                    TextureKey::thumbnail(&item)
+                };
+                self.media_textures
+                    .finish(&self.context, key, token, image, Instant::now());
+            }
+            Event::MediaCatalog { kind, result } => {
+                if matches!(kind, CatalogKind::StickerSet(_)) {
+                    self.media_catalogs.retain(|key, _| {
+                        !matches!(key, CatalogKind::StickerSet(_)) || *key == kind
+                    });
+                }
+                self.media_catalogs.insert(
+                    kind,
+                    match result {
+                        Ok(items) => CatalogState::Ready(items),
+                        Err(error) => CatalogState::Failed(error),
+                    },
+                );
+            }
+            Event::StickerSets(result) => match result {
+                Ok(sets) => self.sticker_sets = sets,
+                Err(error) => self.status = error,
+            },
+            Event::Playback { token, result } => {
+                if self.playback == Some(token) {
+                    self.playback = None;
+                    match result.and_then(|path| {
+                        crate::native_media::open(&path).map_err(|e| e.to_string())
+                    }) {
+                        Ok(()) => self.status.clear(),
+                        Err(error) => self.status = error,
+                    }
+                }
+            }
             Event::Avatar { chat, photo, bytes } => {
                 let current = self
                     .dialogs
@@ -400,6 +638,12 @@ impl App {
             request,
             before,
         }) {
+            self.media_items.clear();
+            self.media_textures.clear_full();
+            self.viewer.item = None;
+            self.viewer_origin = None;
+            self.picker.open = false;
+            self.revealed_spoilers.clear();
             self.selected = Some(chat);
             self.request = request;
             self.messages.0.clear();
@@ -1048,6 +1292,7 @@ impl App {
         if let Some(archived) = archive_action {
             self.send(Command::Archive { chat, archived });
         }
+        let mut picker_anchor = egui::Rect::NOTHING;
         egui::TopBottomPanel::bottom("composer")
             .frame(
                 egui::Frame::new()
@@ -1068,33 +1313,47 @@ impl App {
                         );
                     });
                     let available = (ui.available_width() - 82.0).max(100.0);
+                    let shortcuts_allowed=self.chat_shortcuts_allowed(context);
                     let draft = self.drafts.entry(chat).or_default();
-                    let response = ui.add_sized(
+                    let composer_id=egui::Id::new(("composer-input",chat));
+                    let send_key=shortcuts_allowed
+                        && context.memory(|memory| memory.has_focus(composer_id))
+                        && context.input_mut(|input| {
+                            let mut send=false;
+                            input.events.retain(|event| {
+                                let matched=matches!(event,egui::Event::Key {key:egui::Key::Enter,pressed:true,modifiers,..} if !modifiers.shift && !modifiers.alt);
+                                send|=matched;
+                                !matched
+                            });
+                            send
+                        });
+                    ui.add_sized(
                         [available, 36.0],
                         egui::TextEdit::multiline(&mut draft.text)
+                            .id(composer_id)
+                            .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT,egui::Key::Enter))
                             .hint_text("Сообщение…")
                             .desired_rows(1)
                             .char_limit(4096)
                             .frame(false)
                             .margin(egui::Margin::symmetric(6, 8)),
                     );
-                    send |= response.has_focus()
-                        && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
-                    ui.add_enabled_ui(false, |ui| {
-                        icon_button(
+                    send |= send_key;
+                    let emoji_button=icon_button(
                             ui,
                             &self.icons,
                             Icon::Emoji,
-                            "Стикеры пока недоступны",
+                            "Эмодзи, стикеры и GIF",
                             egui::vec2(34.0, 42.0),
                         );
-                    });
+                    picker_anchor=emoji_button.rect;
+                    if emoji_button.clicked() {self.picker.open = !self.picker.open;}
                     ui.add_enabled_ui(!draft.pending() && !draft.text.trim().is_empty(), |ui| {
                         send |= icon_button(
                             ui,
                             &self.icons,
                             Icon::Send,
-                            "Отправить · Ctrl+Enter",
+                            "Отправить · Enter, перенос строки · Shift+Enter",
                             egui::vec2(38.0, 42.0),
                         )
                         .clicked();
@@ -1113,6 +1372,21 @@ impl App {
                     }
                 }
             });
+        if self.picker.open && !self.settings_open && self.viewer.item.is_none() {
+            if self.picker.tab == crate::media_ui::PickerTab::Stickers && !self.sets_requested {
+                self.sets_requested = self.background(Command::StickerSets);
+            }
+            let actions = self.picker.show(
+                context,
+                picker_anchor,
+                &self.media_catalogs,
+                &self.sticker_sets,
+                &mut self.media_textures,
+            );
+            for action in actions {
+                self.picker_action(chat, action);
+            }
+        }
         let c = self.colors;
         let progress = self
             .appearance
@@ -1131,6 +1405,8 @@ impl App {
                 paint_wallpaper(ui, self.wallpaper.as_ref(), self.appearance.theme.tiled);
                 let mut older = None;
                 let mut edits = None;
+                let mut media_requests = Vec::new();
+                let mut view_media = None;
                 let max_width = (ui.available_width() * 0.8).clamp(100.0, 520.0);
                 let available_height = ui.available_height();
                 let read_outbox = self
@@ -1143,17 +1419,39 @@ impl App {
                     .0
                     .iter()
                     .map(|message| {
-                        let mut job =
-                            crate::chat_ui::message_job(message, c, message.id <= read_outbox);
-                        job.wrap.max_width = max_width - 22.0;
+                        let has_media = self.media_items.contains_key(&message.id);
+                        let body = if has_media
+                            && (message.text.starts_with("[Медиа или служебное")
+                                || self.media_items.get(&message.id).is_some_and(|item| {
+                                    message.text == format!("[{}]", item.kind.label())
+                                })) {
+                            ""
+                        } else {
+                            message.text.as_str()
+                        };
+                        let mut job = crate::chat_ui::message_job_with_text(
+                            message,
+                            c,
+                            message.id <= read_outbox,
+                            body,
+                        );
+                        job.wrap.max_width = self.media_items.get(&message.id).map_or(max_width-22.0,|item|media_tile_size(item,max_width-22.0).x);
                         job
                     })
                     .collect::<Vec<_>>();
-                let height = jobs
-                    .iter()
-                    .map(|job| ui.painter().layout_job(job.clone()).size().y + 15.0)
-                    .sum::<f32>();
+                let height =
+                    jobs.iter()
+                        .zip(self.messages.0.iter())
+                        .map(|(job, message)| {
+                            ui.painter().layout_job(job.clone()).size().y
+                                + 15.0
+                                + self.media_items.get(&message.id).map_or(0.0, |item| {
+                                    media_tile_size(item, max_width - 22.0).y + 5.0
+                                })
+                        })
+                        .sum::<f32>();
                 let mut last_side = None;
+                let mut last_date = None;
                 egui::ScrollArea::vertical()
                     .id_salt(("history", chat, self.request))
                     .stick_to_bottom(true)
@@ -1203,6 +1501,18 @@ impl App {
                             ui.add_space((available_height - height - 12.0).max(0.0));
                         }
                         for (message, job) in self.messages.0.iter().zip(jobs) {
+                            let date = crate::chat_ui::display_date(message.timestamp);
+                            if last_date.as_ref() != Some(&date) {
+                                ui.add_space(7.0);
+                                let font=egui::FontId::proportional(12.0);
+                                let width=ui.painter().layout_no_wrap(date.clone(),font.clone(),c.secondary).size().x+20.0;
+                                let (row,_)=ui.allocate_exact_size(egui::vec2(ui.available_width(),22.0),egui::Sense::hover());
+                                let pill=egui::Rect::from_center_size(row.center(),egui::vec2(width,22.0));
+                                ui.painter().rect_filled(pill,12,c.panel.gamma_multiply(0.8));
+                                ui.painter().text(pill.center(),egui::Align2::CENTER_CENTER,&date,font,c.secondary);
+                                ui.add_space(5.0);
+                                last_date = Some(date);
+                            }
                             if last_side.is_some_and(|side| side != message.outgoing) {
                                 ui.add_space(5.0);
                             }
@@ -1221,6 +1531,103 @@ impl App {
                                             .inner_margin(egui::Margin::symmetric(11, 6))
                                             .show(ui, |ui| {
                                                 ui.set_max_width(max_width - 22.0);
+                                                if let Some(item) =
+                                                    self.media_items.get(&message.id)
+                                                {
+                                                    let tile =
+                                                        media_tile_size(item, max_width - 22.0);
+                                                    ui.set_max_width(tile.x);
+                                                    let (rect, response) = ui.allocate_exact_size(
+                                                        tile,
+                                                        egui::Sense::click(),
+                                                    );
+                                                    let spoiler = item.spoiler
+                                                        && !self
+                                                            .revealed_spoilers
+                                                            .contains(&item.id);
+                                                    let key = TextureKey::thumbnail(item);
+                                                    if ui.is_rect_visible(rect) {
+                                                        if !spoiler
+                                                            && let Some((id, size)) = self
+                                                                .media_textures
+                                                                .get(key, Instant::now())
+                                                        {
+                                                            crate::media_ui::paint_fit(
+                                                                ui.painter(),
+                                                                id,
+                                                                size,
+                                                                rect,
+                                                            );
+                                                        } else {
+                                                            ui.painter().rect_filled(
+                                                                rect,
+                                                                8,
+                                                                c.history.gamma_multiply(0.7),
+                                                            );
+                                                            ui.painter().text(
+                                                                rect.center(),
+                                                                egui::Align2::CENTER_CENTER,
+                                                                if spoiler {
+                                                                    "Нажмите, чтобы открыть спойлер"
+                                                                } else if !item.emoji.is_empty() {
+                                                                    &item.emoji
+                                                                } else {
+                                                                    item.kind.label()
+                                                                },
+                                                                egui::FontId::proportional(16.0),
+                                                                c.secondary,
+                                                            );
+                                                            if !spoiler
+                                                                && let Some(token) = self
+                                                                    .media_textures
+                                                                    .request(key, Instant::now())
+                                                            {
+                                                                media_requests.push((
+                                                                    MediaOrigin::Message {
+                                                                        chat,
+                                                                        id: message.id,
+                                                                    },
+                                                                    item.clone(),
+                                                                    token,
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                    response.widget_info(|| {
+                                                        egui::WidgetInfo::labeled(
+                                                            egui::WidgetType::Button,
+                                                            ui.is_enabled(),
+                                                            format!(
+                                                                "Открыть {}",
+                                                                item.kind.label()
+                                                            ),
+                                                        )
+                                                    });
+                                                    if !spoiler && matches!(item.kind,ayulite_rust::media::MediaKind::Video|ayulite_rust::media::MediaKind::Animation) {
+                                                        ui.painter().circle_filled(rect.center(),19.0,Color32::from_black_alpha(130));
+                                                        ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,"▶",egui::FontId::proportional(22.0),Color32::WHITE);
+                                                    }
+                                                    if response.clicked() {
+                                                        if spoiler {
+                                                            self.revealed_spoilers.insert(item.id);
+                                                        } else {
+                                                            view_media = Some((
+                                                                MediaOrigin::Message {
+                                                                    chat,
+                                                                    id: message.id,
+                                                                },
+                                                                item.clone(),
+                                                            ));
+                                                        }
+                                                    }
+                                                    if !item.is_image() {
+                                                        ui.label(
+                                                            RichText::new(&item.name)
+                                                                .small()
+                                                                .color(c.secondary),
+                                                        );
+                                                    }
+                                                }
                                                 ui.add(
                                                     egui::Label::new(job).wrap().selectable(true),
                                                 )
@@ -1266,6 +1673,13 @@ impl App {
                 }
                 if let Some(id) = edits {
                     self.send(Command::Edits { chat, id });
+                }
+                for (origin, item, token) in media_requests {
+                    self.request_media(origin, &item, token, false);
+                }
+                if let Some((origin, item)) = view_media {
+                    self.viewer_origin = Some(origin);
+                    self.viewer.item = Some(item);
                 }
             });
     }
@@ -1512,7 +1926,7 @@ impl App {
                 Some(match preset {
                     1 => Theme::night(),
                     2 => Theme::light(),
-                    _ => Theme::default(),
+                    _ => Theme::graphite(),
                 }),
                 None,
             );
@@ -1793,6 +2207,135 @@ impl App {
             self.colors = Colors::new(&self.appearance.theme);
             self.wallpaper = load_wallpaper(&self.context, &self.appearance.theme);
         }
+        if matches!(
+            screen.as_str(),
+            "media" | "viewer" | "emoji" | "stickers" | "gifs"
+        ) {
+            let make_item = |id, kind, name: &str, mime: &str| MediaItem {
+                id,
+                kind,
+                name: name.into(),
+                mime_type: mime.into(),
+                size: 4096,
+                width: 320,
+                height: 180,
+                duration_seconds: Some(4.0),
+                emoji: if kind == ayulite_rust::media::MediaKind::Sticker {
+                    "🙂".into()
+                } else {
+                    String::new()
+                },
+                spoiler: false,
+            };
+            let photo = make_item(
+                10001,
+                ayulite_rust::media::MediaKind::Photo,
+                "Тестовая фотография",
+                "image/jpeg",
+            );
+            let video = make_item(
+                10002,
+                ayulite_rust::media::MediaKind::Video,
+                "Тестовое видео",
+                "video/mp4",
+            );
+            self.media_items.insert(1, photo.clone());
+            self.media_items.insert(2, video.clone());
+            self.messages.0[0].text = "Фотография открывается по нажатию".into();
+            self.messages.0[1].text = "Видео и звук — через проигрыватель Windows".into();
+            let stickers: Vec<_> = (0..12)
+                .map(|id| {
+                    make_item(
+                        11000 + id,
+                        ayulite_rust::media::MediaKind::Sticker,
+                        "Тестовый стикер",
+                        "image/webp",
+                    )
+                })
+                .collect();
+            let gifs: Vec<_> = (0..9)
+                .map(|id| {
+                    make_item(
+                        12000 + id,
+                        ayulite_rust::media::MediaKind::Animation,
+                        "Тестовый GIF",
+                        "video/mp4",
+                    )
+                })
+                .collect();
+            for item in [photo.clone(), video]
+                .iter()
+                .chain(stickers.iter())
+                .chain(gifs.iter())
+            {
+                let key = TextureKey::thumbnail(item);
+                let token = self.media_textures.request(key, Instant::now()).unwrap();
+                let image = image::RgbaImage::from_fn(320, 180, |x, y| {
+                    let shift = (item.id % 40) as u8;
+                    let pixel = if y > 100 {
+                        [44 + shift, 92 + (x % 45) as u8, 108, 255]
+                    } else if (x as i32 - 230).pow(2) + (y as i32 - 48).pow(2) < 500 {
+                        [240, 207, 138, 255]
+                    } else {
+                        [64 + shift, 122 + (y / 4) as u8, 165, 255]
+                    };
+                    image::Rgba(pixel)
+                });
+                self.media_textures.finish(
+                    &self.context,
+                    key,
+                    token,
+                    Some(ayulite_rust::media::DecodedImage {
+                        width: 320,
+                        height: 180,
+                        rgba: image.into_raw(),
+                    }),
+                    Instant::now(),
+                );
+            }
+            self.media_catalogs
+                .insert(CatalogKind::Favorites, CatalogState::Ready(stickers));
+            self.media_catalogs
+                .insert(CatalogKind::SavedGifs, CatalogState::Ready(gifs));
+            self.sets_requested = true;
+            if screen == "viewer" {
+                let token = self
+                    .media_textures
+                    .request(TextureKey::full(&photo), Instant::now())
+                    .unwrap();
+                let image = image::RgbaImage::from_fn(960, 540, |x, y| {
+                    image::Rgba(if y > 300 {
+                        [54, 105 + (x % 30) as u8, 116, 255]
+                    } else {
+                        [82, 142, 183, 255]
+                    })
+                });
+                self.media_textures.finish(
+                    &self.context,
+                    TextureKey::full(&photo),
+                    token,
+                    Some(ayulite_rust::media::DecodedImage {
+                        width: 960,
+                        height: 540,
+                        rgba: image.into_raw(),
+                    }),
+                    Instant::now(),
+                );
+                self.viewer.item = Some(photo);
+                self.viewer_origin = Some(MediaOrigin::Message { chat: 1, id: 1 });
+            }
+            if matches!(screen.as_str(), "emoji" | "stickers" | "gifs") {
+                self.picker.open = true;
+                self.picker.tab = match screen.as_str() {
+                    "stickers" => crate::media_ui::PickerTab::Stickers,
+                    "gifs" => crate::media_ui::PickerTab::Gifs,
+                    _ => crate::media_ui::PickerTab::Emoji,
+                };
+                if screen == "gifs" {
+                    self.picker.catalog = CatalogKind::SavedGifs;
+                }
+            }
+        }
         match screen.as_str() {
             "appearance" => {
                 self.settings_open = true;
@@ -1871,6 +2414,16 @@ impl App {
             self.first_frame = Some(self.started.elapsed().as_millis());
         }
         self.receive();
+        self.ime_active = context.input(|input| {
+            input
+                .events
+                .iter()
+                .fold(self.ime_active, |active, event| match event {
+                    egui::Event::Ime(egui::ImeEvent::Enabled | egui::ImeEvent::Preedit(_)) => true,
+                    egui::Event::Ime(egui::ImeEvent::Disabled | egui::ImeEvent::Commit(_)) => false,
+                    _ => active,
+                })
+        });
         if let Some(duration) = self.benchmark {
             if self.started.elapsed() >= duration {
                 context.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1878,18 +2431,26 @@ impl App {
                 context.request_repaint_after(duration.saturating_sub(self.started.elapsed()));
             }
         }
-        if !self.status.is_empty() {
+        if !self.status.is_empty() || self.chat_sync_error.is_some() {
             egui::TopBottomPanel::bottom("status")
                 .frame(egui::Frame::new().fill(self.colors.history).inner_margin(8))
                 .show(context, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(&self.status)
-                                .size(13.0)
-                                .color(Color32::from_rgb(255, 190, 126)),
+                            RichText::new(if self.status.is_empty() {
+                                self.chat_sync_error.as_deref().unwrap_or_default()
+                            } else {
+                                &self.status
+                            })
+                            .size(13.0)
+                            .color(Color32::from_rgb(255, 190, 126)),
                         );
                         if ui.small_button("×").clicked() {
-                            self.status.clear();
+                            if self.status.is_empty() {
+                                self.chat_sync_error = None;
+                            } else {
+                                self.status.clear();
+                            }
                         }
                     });
                 });
@@ -1918,13 +2479,7 @@ impl App {
         if let Some(error) = self.fatal.as_ref() {
             egui::CentralPanel::default().show(context,|ui| { ui.heading("Не удалось открыть клиент"); ui.label(error); ui.label("Данные профиля сохранены. Закрой окно и проверь доступ к отдельной папке AyuLite Rust."); });
         } else if self.stage == Stage::Ready {
-            if !self.settings_open
-                && !self.folders_open
-                && self.folder_editor.is_none()
-                && self.versions.is_none()
-                && !(self.info_open && context.content_rect().width() < 1000.0)
-                && !egui::Popup::is_any_open(context)
-            {
+            if self.chat_shortcuts_allowed(context) {
                 let search = egui::Id::new("dialog-search");
                 if context.input_mut(|i| {
                     i.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -1951,6 +2506,7 @@ impl App {
             self.settings(context);
         }
         self.folder_dialogs(context);
+        self.media_viewer(context);
         if let Some((chat, id, versions)) = self.versions.as_ref() {
             let mut open = true;
             egui::Window::new(format!("История правок · сообщение {id}"))
@@ -1998,6 +2554,24 @@ impl Drop for App {
             let report = serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"first_ui_update_ms":self.first_frame,"telegram_response_ms":self.connected,"authenticated":self.stage == Stage::Ready,"fatal":self.fatal.is_some()});
             let _ = std::fs::write(profile.root.join("benchmark.json"), report.to_string());
         }
+    }
+}
+
+fn media_tile_size(item: &MediaItem, width: f32) -> egui::Vec2 {
+    if matches!(
+        item.kind,
+        ayulite_rust::media::MediaKind::Audio
+            | ayulite_rust::media::MediaKind::Voice
+            | ayulite_rust::media::MediaKind::File
+    ) {
+        return egui::vec2(width.min(260.0), 60.0);
+    }
+    let available = egui::vec2(width.min(320.0), 220.0);
+    if item.width > 0 && item.height > 0 {
+        crate::media_ui::fit_size(egui::vec2(item.width as f32, item.height as f32), available)
+            .max(egui::vec2(80.0, 60.0))
+    } else {
+        egui::vec2(available.x.min(220.0), 160.0)
     }
 }
 
@@ -2084,6 +2658,144 @@ fn merge_dialogs(dialogs: &mut Vec<Dialog>, items: Vec<Dialog>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovered_chat_sync_clears_its_warning_without_erasing_send_errors_or_drafts() {
+        let context = egui::Context::default();
+        let mut app = ready_fixture(&context);
+        app.handle_event(Event::ChatSync(Some("temporary fixture failure".into())));
+        assert!(app.chat_sync_error.is_some());
+        app.handle_event(Event::Status("send error fixture".into()));
+        app.handle_event(Event::ChatSync(None));
+        assert!(app.chat_sync_error.is_none());
+        assert_eq!(app.status, "send error fixture");
+        assert_eq!(app.drafts[&1].text, "Unsent fixture");
+    }
+
+    #[test]
+    fn composer_shift_enter_inserts_newline_and_emoji_replaces_unicode_selection() {
+        use egui::text::{CCursor, CCursorRange};
+        let ctx = egui::Context::default();
+        let mut app = ready_fixture(&ctx);
+        app.selected = Some(1);
+        app.drafts.get_mut(&1).unwrap().text = "Привет 🌍!".into();
+        gui_frame(&mut app, &ctx, vec![]);
+        let id = egui::Id::new(("composer-input", 1_i64));
+        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::two(CCursor::new(7), CCursor::new(8))));
+        state.store(&ctx, id);
+        app.picker_action(1, PickerAction::InsertEmoji("🙂"));
+        assert_eq!(app.drafts[&1].text, "Привет 🙂!");
+        ctx.memory_mut(|m| m.request_focus(id));
+        gui_frame(
+            &mut app,
+            &ctx,
+            key(egui::Key::Enter, egui::Modifiers::SHIFT),
+        );
+        assert!(
+            app.drafts[&1].text.contains('\n'),
+            "Shift+Enter must create a newline without attempting to send"
+        );
+        assert!(
+            app.status.is_empty(),
+            "newline must not try the disconnected backend"
+        );
+    }
+
+    #[test]
+    fn stale_media_lists_are_ignored_and_reconnect_drops_media_state() {
+        let ctx = egui::Context::default();
+        let mut app = ready_fixture(&ctx);
+        app.selected = Some(1);
+        app.request = 12;
+        let item = MediaItem {
+            id: 25,
+            kind: ayulite_rust::media::MediaKind::Photo,
+            name: "Fixture".into(),
+            mime_type: "image/jpeg".into(),
+            size: 10,
+            width: 20,
+            height: 20,
+            duration_seconds: None,
+            emoji: String::new(),
+            spoiler: false,
+        };
+        app.handle_event(Event::MessageMedia {
+            chat: 2,
+            request: 12,
+            items: vec![(1, item.clone())],
+        });
+        app.handle_event(Event::MessageMedia {
+            chat: 1,
+            request: 11,
+            items: vec![(1, item.clone())],
+        });
+        assert!(app.media_items.is_empty());
+        app.handle_event(Event::MessageMedia {
+            chat: 1,
+            request: 12,
+            items: vec![(1, item.clone())],
+        });
+        assert_eq!(app.media_items.len(), 1);
+        app.viewer.item = Some(item);
+        app.picker.open = true;
+        app.set_stage(Stage::Connecting);
+        assert!(app.media_items.is_empty() && app.viewer.item.is_none() && !app.picker.open);
+        assert_eq!(app.drafts[&1].text, "Unsent fixture");
+    }
+
+    #[test]
+    fn ime_candidate_confirmation_does_not_send_the_composer_draft() {
+        let ctx = egui::Context::default();
+        let mut app = ready_fixture(&ctx);
+        app.selected = Some(1);
+        gui_frame(&mut app, &ctx, vec![]);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("composer-input", 1_i64))));
+        gui_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("候補".into())),
+            ],
+        );
+        gui_frame(&mut app, &ctx, key(egui::Key::Enter, egui::Modifiers::NONE));
+        assert!(
+            app.status.is_empty(),
+            "Enter must confirm IME, not reach the disconnected sending backend"
+        );
+        assert!(!app.drafts[&1].text.is_empty());
+    }
+
+    #[test]
+    fn narrow_contact_modal_blocks_composer_enter() {
+        let ctx = egui::Context::default();
+        let mut app = ready_fixture(&ctx);
+        app.selected = Some(1);
+        app.dialogs.push(Dialog {
+            id: 1,
+            name: "Fixture contact".into(),
+            ..Default::default()
+        });
+        gui_frame(&mut app, &ctx, vec![]);
+        app.info_open = true;
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("composer-input", 1_i64))));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(760.0, 540.0),
+                )),
+                events: key(egui::Key::Enter, egui::Modifiers::NONE),
+                ..Default::default()
+            },
+            |ctx| app.render(ctx),
+        );
+        assert!(app.status.is_empty());
+        assert_eq!(app.drafts[&1].text, "Unsent fixture");
+    }
 
     fn ready_fixture(ctx: &egui::Context) -> App {
         let mut app = App::new(

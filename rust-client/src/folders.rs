@@ -1,7 +1,10 @@
 use crate::archive::Result;
 use grammers_client::{Client, peer::Peer, tl};
 use grammers_session::types::{PeerId, PeerRef};
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DialogKind {
@@ -377,7 +380,10 @@ impl Dialog {
         self.unread_mark = d.unread_mark;
         self.mentions = d.unread_mentions_count.max(0) as u32;
         self.pinned = d.pinned;
-        self.archived = d.folder_id == Some(1);
+        // Partial dialog responses can omit the folder; only an explicit value moves a chat.
+        if let Some(folder) = d.folder_id {
+            self.archived = folder == 1;
+        }
         let tl::enums::PeerNotifySettings::Settings(settings) = &d.notify_settings;
         self.muted = i64::from(
             settings
@@ -498,89 +504,165 @@ pub async fn delete_folder(client: &Client, id: i32) -> Result<()> {
     Ok(())
 }
 
+pub struct DialogRefresh {
+    pub dialogs: Vec<Dialog>,
+    pub completed: Vec<i64>,
+}
+
+fn peer_unavailable(error: &grammers_client::InvocationError) -> bool {
+    [
+        "CHANNEL_INVALID",
+        "CHANNEL_PRIVATE",
+        "PEER_ID_INVALID",
+        "USER_ID_INVALID",
+        "CHAT_ID_INVALID",
+    ]
+    .iter()
+    .any(|name| error.is(name))
+}
+
+async fn dialog_batches<F, Fut>(
+    peers: Vec<(i64, tl::enums::InputDialogPeer)>,
+    mut request: F,
+) -> Result<(Vec<tl::types::messages::PeerDialogs>, Vec<i64>)>
+where
+    F: FnMut(Vec<tl::enums::InputDialogPeer>) -> Fut,
+    Fut: Future<
+        Output = std::result::Result<
+            tl::enums::messages::PeerDialogs,
+            grammers_client::InvocationError,
+        >,
+    >,
+{
+    let mut pending = VecDeque::from([peers]);
+    let mut responses = Vec::new();
+    let mut completed = Vec::new();
+    // Bound a bad-peer recovery burst; unprocessed peers stay queued for the next tick.
+    for _ in 0..8 {
+        let Some(mut batch) = pending.pop_front() else {
+            break;
+        };
+        match request(batch.iter().map(|(_, peer)| peer.clone()).collect()).await {
+            Ok(tl::enums::messages::PeerDialogs::Dialogs(data)) => {
+                completed.extend(batch.iter().map(|(id, _)| *id));
+                responses.push(data);
+            }
+            Err(error) if peer_unavailable(&error) => {
+                if batch.len() == 1 {
+                    // Keep the last known state of inaccessible peers, without poisoning other chats.
+                    completed.push(batch[0].0);
+                } else {
+                    let right = batch.split_off(batch.len() / 2);
+                    pending.push_front(right);
+                    pending.push_front(batch);
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok((responses, completed))
+}
+
 pub async fn refresh_dialogs(
     client: &Client,
     items: &[(PeerRef, Dialog)],
     now: i64,
     defaults: &NotifyDefaults,
-) -> Result<Vec<Dialog>> {
+) -> Result<DialogRefresh> {
     if items.is_empty() {
-        return Ok(vec![]);
+        return Ok(DialogRefresh {
+            dialogs: vec![],
+            completed: vec![],
+        });
     }
     if items.len() > 100 {
         return Err("За один запрос можно обновить не более 100 чатов".into());
     }
-    let tl::enums::messages::PeerDialogs::Dialogs(data) = client
-        .invoke(&tl::functions::messages::GetPeerDialogs {
-            peers: items
-                .iter()
-                .map(|(peer, _)| {
-                    tl::types::InputDialogPeer {
-                        peer: (*peer).into(),
-                    }
-                    .into()
-                })
-                .collect(),
+    let peers = items
+        .iter()
+        .map(|(peer, dialog)| {
+            (
+                dialog.id,
+                tl::types::InputDialogPeer {
+                    peer: if dialog.saved_messages {
+                        tl::enums::InputPeer::PeerSelf
+                    } else {
+                        (*peer).into()
+                    },
+                }
+                .into(),
+            )
         })
-        .await?;
+        .collect();
+    let (responses, completed) = dialog_batches(peers, |peers| async move {
+        client
+            .invoke(&tl::functions::messages::GetPeerDialogs { peers })
+            .await
+    })
+    .await?;
     let mut result = Vec::new();
-    for raw in data.dialogs {
-        let tl::enums::Dialog::Dialog(d) = &raw else {
-            continue;
-        };
-        let id = PeerId::from(&d.peer).bot_api_dialog_id_unchecked();
-        let Some((_, old)) = items.iter().find(|(_, item)| item.id == id) else {
-            continue;
-        };
-        let mut item = old.clone();
-        if let tl::enums::Peer::User(peer) = &d.peer
-            && let Some(user) = data.users.iter().find(|u| u.id() == peer.user_id)
-        {
-            item.update_peer(&Peer::User(grammers_client::peer::User::from_raw(
-                client,
-                user.clone(),
-            )));
-        }
-        if let Some(chat) = data.chats.iter().find(|c| {
-            match c {
-                tl::enums::Chat::Empty(c) => PeerId::chat_unchecked(c.id),
-                tl::enums::Chat::Chat(c) => PeerId::chat_unchecked(c.id),
-                tl::enums::Chat::Forbidden(c) => PeerId::chat_unchecked(c.id),
-                tl::enums::Chat::Channel(c) => PeerId::channel_unchecked(c.id),
-                tl::enums::Chat::ChannelForbidden(c) => PeerId::channel_unchecked(c.id),
-                tl::enums::Chat::Community(c) => PeerId::channel_unchecked(c.id),
-                tl::enums::Chat::CommunityForbidden(c) => PeerId::channel_unchecked(c.id),
+    for data in responses {
+        for raw in data.dialogs {
+            let tl::enums::Dialog::Dialog(d) = &raw else {
+                continue;
+            };
+            let id = PeerId::from(&d.peer).bot_api_dialog_id_unchecked();
+            let Some((_, old)) = items.iter().find(|(_, item)| item.id == id) else {
+                continue;
+            };
+            let mut item = old.clone();
+            if let tl::enums::Peer::User(peer) = &d.peer
+                && let Some(user) = data.users.iter().find(|u| u.id() == peer.user_id)
+            {
+                item.update_peer(&Peer::User(grammers_client::peer::User::from_raw(
+                    client,
+                    user.clone(),
+                )));
             }
-            .bot_api_dialog_id_unchecked()
-                == id
-        }) {
-            item.update_peer(&Peer::from_raw(client, chat.clone()));
-        }
-        item.apply_raw(&raw, now, defaults);
-        if let Some(message) = data.messages.iter().find(|m| match m {
-            tl::enums::Message::Message(m) => {
-                m.id == d.top_message
-                    && PeerId::from(&m.peer_id).bot_api_dialog_id_unchecked() == id
+            if let Some(chat) = data.chats.iter().find(|c| {
+                match c {
+                    tl::enums::Chat::Empty(c) => PeerId::chat_unchecked(c.id),
+                    tl::enums::Chat::Chat(c) => PeerId::chat_unchecked(c.id),
+                    tl::enums::Chat::Forbidden(c) => PeerId::chat_unchecked(c.id),
+                    tl::enums::Chat::Channel(c) => PeerId::channel_unchecked(c.id),
+                    tl::enums::Chat::ChannelForbidden(c) => PeerId::channel_unchecked(c.id),
+                    tl::enums::Chat::Community(c) => PeerId::channel_unchecked(c.id),
+                    tl::enums::Chat::CommunityForbidden(c) => PeerId::channel_unchecked(c.id),
+                }
+                .bot_api_dialog_id_unchecked()
+                    == id
+            }) {
+                item.update_peer(&Peer::from_raw(client, chat.clone()));
             }
-            tl::enums::Message::Service(m) => {
-                m.id == d.top_message
-                    && PeerId::from(&m.peer_id).bot_api_dialog_id_unchecked() == id
+            item.apply_raw(&raw, now, defaults);
+            if let Some(message) = data.messages.iter().find(|m| match m {
+                tl::enums::Message::Message(m) => {
+                    m.id == d.top_message
+                        && PeerId::from(&m.peer_id).bot_api_dialog_id_unchecked() == id
+                }
+                tl::enums::Message::Service(m) => {
+                    m.id == d.top_message
+                        && PeerId::from(&m.peer_id).bot_api_dialog_id_unchecked() == id
+                }
+                _ => false,
+            }) {
+                item.preview = message_preview(message);
+                item.date = i64::from(match message {
+                    tl::enums::Message::Message(m) => m.date,
+                    tl::enums::Message::Service(m) => m.date,
+                    _ => 0,
+                });
+            } else if d.top_message == 0 {
+                item.preview.clear();
+                item.date = 0;
             }
-            _ => false,
-        }) {
-            item.preview = message_preview(message);
-            item.date = i64::from(match message {
-                tl::enums::Message::Message(m) => m.date,
-                tl::enums::Message::Service(m) => m.date,
-                _ => 0,
-            });
-        } else if d.top_message == 0 {
-            item.preview.clear();
-            item.date = 0;
+            result.push(item);
         }
-        result.push(item);
     }
-    Ok(result)
+    Ok(DialogRefresh {
+        dialogs: result,
+        completed,
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -589,6 +671,7 @@ pub enum MetadataChange {
     Folders,
     Notifications,
     Peers(Vec<i64>),
+    Archive(Vec<(i64, bool)>),
     All,
 }
 
@@ -602,12 +685,15 @@ pub fn metadata_change(update: &tl::enums::Update) -> MetadataChange {
     match update {
         U::DialogFilter(_) | U::DialogFilterOrder(_) | U::DialogFilters => MetadataChange::Folders,
         U::NotifySettings(_) => MetadataChange::Notifications,
-        U::FolderPeers(u) => MetadataChange::Peers(
+        U::FolderPeers(u) => MetadataChange::Archive(
             u.folder_peers
                 .iter()
                 .map(|p| {
                     let tl::enums::FolderPeer::Peer(p) = p;
-                    PeerId::from(&p.peer).bot_api_dialog_id_unchecked()
+                    (
+                        PeerId::from(&p.peer).bot_api_dialog_id_unchecked(),
+                        p.folder_id == 1,
+                    )
                 })
                 .collect(),
         ),
@@ -638,6 +724,58 @@ pub fn metadata_change(update: &tl::enums::Update) -> MetadataChange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn one_inaccessible_peer_cannot_block_other_dialogs_and_recovery_is_bounded() {
+        use grammers_client::{InvocationError, sender::RpcError};
+        let peers = (1..=4)
+            .map(|id| {
+                (
+                    id,
+                    tl::types::InputDialogPeer {
+                        peer: tl::types::InputPeerUser {
+                            user_id: id,
+                            access_hash: 0,
+                        }
+                        .into(),
+                    }
+                    .into(),
+                )
+            })
+            .collect();
+        let mut calls = 0;
+        let (_,completed)=dialog_batches(peers,|peers| {
+            calls+=1;
+            let bad=peers.iter().any(|peer|matches!(peer,tl::enums::InputDialogPeer::Peer(p) if matches!(&p.peer,tl::enums::InputPeer::User(u) if u.user_id==2)));
+            std::future::ready(if bad {Err(InvocationError::Rpc(RpcError {code:400,name:"PEER_ID_INVALID".into(),value:None,caused_by:None}))} else {Ok(tl::types::messages::PeerDialogs {dialogs:vec![],messages:vec![],chats:vec![],users:vec![],state:tl::types::updates::State {pts:0,qts:0,date:0,seq:0,unread_count:0}.into()}.into())})
+        }).await.unwrap();
+        assert!(calls <= 8);
+        for id in 1..=4 {
+            assert!(completed.contains(&id));
+        }
+        let error = dialog_batches(
+            vec![(
+                1,
+                tl::types::InputDialogPeer {
+                    peer: tl::enums::InputPeer::PeerSelf,
+                }
+                .into(),
+            )],
+            |_| {
+                std::future::ready(Err(InvocationError::Rpc(RpcError {
+                    code: 420,
+                    name: "FLOOD_WAIT".into(),
+                    value: Some(40),
+                    caused_by: None,
+                })))
+            },
+        )
+        .await;
+        assert!(
+            error.is_err(),
+            "transport and rate errors must propagate to backoff, not be discarded"
+        );
+    }
 
     #[test]
     fn recipient_read_updates_refresh_outbox_checkmarks_in_users_and_channels() {
@@ -921,7 +1059,7 @@ mod tests {
         });
         assert_eq!(
             metadata_change(&update),
-            MetadataChange::Peers(vec![42, -1_000_000_000_042])
+            MetadataChange::Archive(vec![(42, true), (-1_000_000_000_042, false)])
         );
         assert_eq!(
             metadata_change(&tl::enums::Update::DialogFilters),
@@ -984,7 +1122,10 @@ mod tests {
         let tl::enums::PeerNotifySettings::Settings(settings) = &mut raw.notify_settings;
         settings.mute_until = Some(100);
         raw.folder_id = None;
+        dialog.apply_raw(&raw.clone().into(), 100, &defaults);
+        assert!(!dialog.muted && dialog.archived);
+        raw.folder_id = Some(0);
         dialog.apply_raw(&raw.into(), 100, &defaults);
-        assert!(!dialog.muted && !dialog.archived);
+        assert!(!dialog.archived);
     }
 }

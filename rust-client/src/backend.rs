@@ -102,7 +102,35 @@ pub enum Stage {
 
 pub use crate::folders::Dialog;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MediaOrigin {
+    Message {
+        chat: i64,
+        id: i32,
+    },
+    Catalog {
+        kind: crate::media::CatalogKind,
+        id: i64,
+    },
+}
+
 pub enum Command {
+    MediaImage {
+        origin: MediaOrigin,
+        token: u64,
+        full: bool,
+    },
+    MediaCatalog(crate::media::CatalogKind),
+    StickerSets,
+    SendMedia {
+        chat: i64,
+        origin: MediaOrigin,
+    },
+    PlayMedia {
+        origin: MediaOrigin,
+        token: u64,
+        path: PathBuf,
+    },
     Avatar {
         chat: i64,
         photo: i64,
@@ -138,6 +166,27 @@ pub enum Command {
 }
 
 pub enum Event {
+    ChatSync(Option<String>),
+    MessageMedia {
+        chat: i64,
+        request: u64,
+        items: Vec<(i32, crate::media::MediaItem)>,
+    },
+    MediaImage {
+        item: crate::media::MediaItem,
+        token: u64,
+        full: bool,
+        image: Option<crate::media::DecodedImage>,
+    },
+    MediaCatalog {
+        kind: crate::media::CatalogKind,
+        result: std::result::Result<Vec<crate::media::MediaItem>, String>,
+    },
+    StickerSets(std::result::Result<Vec<crate::media::StickerSetInfo>, String>),
+    Playback {
+        token: u64,
+        result: std::result::Result<PathBuf, String>,
+    },
     Avatar {
         chat: i64,
         photo: i64,
@@ -391,6 +440,10 @@ async fn run_connection(
         ready: false,
         bootstrap: false,
         last_acked: None,
+        media_sources: HashMap::new(),
+        unresolved_peers: HashSet::new(),
+        media_catalogs: HashMap::new(),
+        sticker_sets: Vec::new(),
     };
     let mut pump = None;
     let mut reconnect = configuration.clone();
@@ -527,6 +580,10 @@ async fn update_pump(
 }
 
 struct Worker {
+    unresolved_peers: HashSet<i64>,
+    media_sources: HashMap<(i64, i32), crate::media::MediaSource>,
+    media_catalogs: HashMap<crate::media::CatalogKind, Vec<crate::media::MediaSource>>,
+    sticker_sets: Vec<crate::media::StickerSetInfo>,
     session: Arc<ProtectedSession>,
     client: Client,
     archive: Archive,
@@ -549,7 +606,46 @@ struct Worker {
     last_acked: Option<(i64, u64)>,
 }
 
+enum MediaJob {
+    Event(Event),
+    Catalog(
+        crate::media::CatalogKind,
+        std::result::Result<Vec<crate::media::MediaSource>, String>,
+    ),
+    Sets(std::result::Result<Vec<crate::media::StickerSetInfo>, String>),
+}
+
 impl Worker {
+    fn media_source(&self, origin: MediaOrigin) -> Option<&crate::media::MediaSource> {
+        match origin {
+            MediaOrigin::Message { chat, id } => self.media_sources.get(&(chat, id)),
+            MediaOrigin::Catalog { kind, id } => self
+                .media_catalogs
+                .get(&kind)?
+                .iter()
+                .find(|source| source.item().id == id),
+        }
+    }
+
+    fn remember_media(&mut self, message: &TelegramMessage) {
+        let Some(chat) = message.peer_id().bot_api_dialog_id() else {
+            return;
+        };
+        if !self.view.is_some_and(|view| view.chat == chat) {
+            return;
+        }
+        let key = (chat, message.id());
+        self.media_sources.remove(&key);
+        if let Some(source) = crate::media::from_message(message) {
+            self.media_sources.insert(key, source);
+        }
+        while self.media_sources.len() > MESSAGE_WINDOW {
+            if let Some(key) = self.media_sources.keys().min_by_key(|(_, id)| *id).copied() {
+                self.media_sources.remove(&key);
+            }
+        }
+    }
+
     async fn run(
         &mut self,
         updates: tokio::sync::mpsc::Receiver<grammers_session::updates::UpdatesLike>,
@@ -622,8 +718,10 @@ impl Worker {
         let mut metadata = tokio::time::interval(Duration::from_secs(3));
         metadata.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut next_snapshot = tokio::time::Instant::now() + Duration::from_secs(120);
+        let mut metadata_retry = tokio::time::Instant::now();
         let (sender, mut batches) = mpsc::channel(1);
         let mut avatars = tokio::task::JoinSet::new();
+        let mut media_jobs = tokio::task::JoinSet::new();
         loop {
             if self.ready && pump.is_none() {
                 if self.archive.checkpoint()?.is_none() {
@@ -697,6 +795,51 @@ impl Worker {
                 }
                 command = commands.recv() => {
                     let Some(command) = command else { return Ok(false); };
+                    if let Command::MediaCatalog(kind) = &command {
+                        let kind=*kind;
+                        if self.ready && media_jobs.len()<2 {
+                            let access = match kind {
+                                crate::media::CatalogKind::StickerSet(id) => self.sticker_sets.iter().find(|s|s.id==id).map(|s|s.access_hash),
+                                _=>None,
+                            };
+                            let client=self.client.clone();
+                            media_jobs.spawn(async move {MediaJob::Catalog(kind,crate::media::load_catalog(&client,kind,access).await)});
+                        } else {events.send(Event::MediaCatalog {kind,result:Err("Дождись завершения загрузки и повтори".into())}).await;}
+                        continue;
+                    }
+                    if matches!(&command,Command::StickerSets) {
+                        if self.ready && media_jobs.len()<2 {
+                            let client=self.client.clone();
+                            media_jobs.spawn(async move {MediaJob::Sets(crate::media::load_sticker_sets(&client).await)});
+                        } else {events.send(Event::StickerSets(Err("Дождись завершения загрузки и повтори".into()))).await;}
+                        continue;
+                    }
+                    if let Command::MediaImage { origin, token, full } = &command {
+                        if let Some(source) = self.media_source(*origin).cloned() {
+                            let (token,full) = (*token,*full);
+                            let item = source.item();
+                            if self.ready && media_jobs.len() < 2 {
+                                let client = self.client.clone();
+                                media_jobs.spawn(async move {
+                                    let image = if full { crate::media::download_image(&client,&source).await }
+                                        else { crate::media::download_thumbnail(&client,&source).await }.ok();
+                                    MediaJob::Event(Event::MediaImage {item,token,full,image})
+                                });
+                            } else { events.send(Event::MediaImage {item,token,full,image:None}).await; }
+                        }
+                        continue;
+                    }
+                    if let Command::PlayMedia { origin, token, path } = &command {
+                        let (token,path) = (*token,path.clone());
+                        if let Some(source) = self.media_source(*origin).cloned().filter(|_| self.ready && media_jobs.len()<2) {
+                            let client = self.client.clone();
+                            media_jobs.spawn(async move {
+                                let result = crate::media::download_file(&client,&source,&path).await.map(|()| path);
+                                MediaJob::Event(Event::Playback {token,result})
+                            });
+                        } else { events.send(Event::Playback {token,result:Err("Дождись завершения загрузки и повтори".into())}).await; }
+                        continue;
+                    }
                     if let Command::Avatar {chat,photo}=command {
                         if self.ready && avatars.len()<crate::avatars::PARALLEL
                             && self.dialog_cache.get(&chat).is_some_and(|d| d.photo_id==Some(photo))
@@ -708,12 +851,13 @@ impl Worker {
                     }
                     let qr = match &command { Command::Qr { generation } => Some(*generation), _ => None };
                     let sent = match &command { Command::Send {chat,nonce,..} => Some((*chat,*nonce)), _ => None };
+                    let media_send=matches!(&command,Command::SendMedia {..});
                     let result = tokio::time::timeout(Duration::from_secs(30), self.command(command, events)).await;
                     if let Some(generation) = qr.filter(|_| !matches!(&result, Ok(Ok(())))) {
                         events.send(Event::QrError { generation }).await;
                     } else { match result {
                         Ok(Err(error)) => events.send(Event::Status(format!("Не удалось выполнить действие: {error}"))).await,
-                        Err(_) => events.send(Event::Status(if sent.is_some() { "Ответ на отправку не получен. Проверь диалог перед повторной отправкой" } else { "Telegram не ответил вовремя. Действие можно повторить" }.into())).await,
+                        Err(_) => events.send(Event::Status(if sent.is_some() || media_send { "Ответ на отправку не получен. Проверь диалог перед повторной отправкой" } else { "Telegram не ответил вовремя. Действие можно повторить" }.into())).await,
                         _ => {}
                     }}
                     if let Some((chat,nonce)) = sent && self.last_acked != Some((chat,nonce)) { events.send(Event::Sent {chat,nonce,success:false}).await; }
@@ -721,6 +865,26 @@ impl Worker {
                 }
                 avatar=avatars.join_next(), if !avatars.is_empty()=> {
                     if let Some(Ok((chat,photo,bytes)))=avatar { events.send(Event::Avatar {chat,photo,bytes}).await; }
+                }
+                media = media_jobs.join_next(), if !media_jobs.is_empty() => {
+                    if let Some(Ok(result)) = media {
+                        match result {
+                            MediaJob::Event(event)=>events.send(event).await,
+                            MediaJob::Sets(result)=> {
+                                if let Ok(sets)=&result {self.sticker_sets=sets.clone();}
+                                events.send(Event::StickerSets(result)).await;
+                            }
+                            MediaJob::Catalog(kind,result)=> {
+                                let result=result.map(|sources| {
+                                    let items=sources.iter().map(|s|s.item()).collect();
+                                    if matches!(kind,crate::media::CatalogKind::StickerSet(_)) {self.media_catalogs.retain(|key,_| !matches!(key,crate::media::CatalogKind::StickerSet(_)));}
+                                    self.media_catalogs.insert(kind,sources);
+                                    items
+                                });
+                                events.send(Event::MediaCatalog {kind,result}).await;
+                            }
+                        }
+                    }
                 }
                 batch = batches.recv(), if pump.is_some() => {
                     let batch = match batch.ok_or("Update worker stopped")?? {
@@ -735,7 +899,16 @@ impl Worker {
                     let _ = batch.ack.send(());
                     if refresh { self.history(events).await?; }
                 }
-                _ = metadata.tick(), if self.ready => {
+                _ = metadata.tick(), if self.ready && tokio::time::Instant::now() >= metadata_retry => {
+                    if !self.unresolved_peers.is_empty() && !self.dialogs_done.iter().all(|done|*done) {
+                        let _=tokio::time::timeout(Duration::from_secs(10),self.dialog_page(events)).await;
+                    }
+                    if self.dialogs_done.iter().all(|done|*done) {
+                        for id in self.unresolved_peers.drain() {
+                            self.dialog_cache.remove(&id);
+                            self.dirty_peers.remove(&id);
+                        }
+                    }
                     if tokio::time::Instant::now() >= next_snapshot {
                         self.metadata_dirty = true; self.folders_dirty = true;
                         next_snapshot = tokio::time::Instant::now() + Duration::from_secs(120);
@@ -743,8 +916,20 @@ impl Worker {
                     if self.folders_dirty && !matches!(tokio::time::timeout(Duration::from_secs(10), self.refresh_folders(events)).await, Ok(Ok(()))) {
                         events.send(Event::Status("Не удалось обновить папки. Повторим автоматически".into())).await;
                     }
-                    if (self.metadata_dirty || !self.dirty_peers.is_empty()) && !matches!(tokio::time::timeout(Duration::from_secs(15), self.refresh_metadata(events)).await, Ok(Ok(()))) {
-                        events.send(Event::Status("Не удалось обновить состояние чатов. Повторим автоматически".into())).await;
+                    if self.metadata_dirty || !self.dirty_peers.is_empty() {
+                        match tokio::time::timeout(Duration::from_secs(15), self.refresh_metadata(events)).await {
+                            Ok(Ok(())) => {events.send(Event::ChatSync(None)).await;},
+                            result => {
+                                let wait = result.as_ref().ok().and_then(|r| r.as_ref().err()).and_then(|e| e.downcast_ref::<grammers_client::InvocationError>()).and_then(retry_delay).unwrap_or(Duration::from_secs(30));
+                                let reason=match result.as_ref().ok().and_then(|r|r.as_ref().err()).and_then(|e|e.downcast_ref::<grammers_client::InvocationError>()) {
+                                    Some(grammers_client::InvocationError::Rpc(error))=>format!("Telegram: ошибка {}",error.code),
+                                    Some(grammers_client::InvocationError::Io(_))=>"Соединение с Telegram прервано".into(),
+                                    _=>"Telegram не ответил вовремя".into(),
+                                };
+                                metadata_retry = tokio::time::Instant::now() + wait;
+                                events.send(Event::ChatSync(Some(format!("{reason}. Обновление чатов повторится через {} с",wait.as_secs())))).await;
+                            }
+                        }
                     }
                 }
                 _ = sync.tick() => {
@@ -792,14 +977,29 @@ impl Worker {
 
     async fn refresh_metadata(&mut self, events: &mut Events) -> Result<()> {
         let all = self.metadata_dirty;
-
         if all {
-            self.notify_defaults = folders::fetch_notify_defaults(&self.client).await?;
+            self.dirty_peers.extend(self.dialog_cache.keys().copied());
+            self.metadata_dirty = false;
+            // Auxiliary notification and pin requests cannot block dialog membership refresh.
+            if let Ok(Ok(defaults)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                folders::fetch_notify_defaults(&self.client),
+            )
+            .await
+            {
+                self.notify_defaults = defaults;
+            }
             for index in 0..2 {
-                let pins = folders::fetch_pin_order(&self.client, index).await?;
-                for (order, id) in pins.into_iter().enumerate() {
-                    if let Some(dialog) = self.dialog_cache.get_mut(&id) {
-                        dialog.pin_order = order;
+                if let Ok(Ok(pins)) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    folders::fetch_pin_order(&self.client, index),
+                )
+                .await
+                {
+                    for (order, id) in pins.into_iter().enumerate() {
+                        if let Some(dialog) = self.dialog_cache.get_mut(&id) {
+                            dialog.pin_order = order;
+                        }
                     }
                 }
             }
@@ -807,20 +1007,25 @@ impl Worker {
         let items: Vec<_> = self
             .dialog_cache
             .values()
-            .filter(|d| all || self.dirty_peers.contains(&d.id))
+            .filter(|d| self.dirty_peers.contains(&d.id))
+            .filter(|d| !self.unresolved_peers.contains(&d.id))
             .filter_map(|d| self.peers.get(&d.id).map(|p| (*p, d.clone())))
+            .take(100)
             .collect();
-        for chunk in items.chunks(100) {
+        if !items.is_empty() {
             let refreshed =
-                folders::refresh_dialogs(&self.client, chunk, unix_now(), &self.notify_defaults)
+                folders::refresh_dialogs(&self.client, &items, unix_now(), &self.notify_defaults)
                     .await?;
-            for dialog in &refreshed {
+            for dialog in &refreshed.dialogs {
                 self.dialog_cache.insert(dialog.id, dialog.clone());
             }
-            events.send(Event::DialogMetadata(refreshed)).await;
+            for id in refreshed.completed {
+                self.dirty_peers.remove(&id);
+            }
+            events.send(Event::DialogMetadata(refreshed.dialogs)).await;
         }
-        self.metadata_dirty = false;
-        self.dirty_peers.clear();
+        self.dirty_peers
+            .retain(|id| self.dialog_cache.contains_key(id) && self.peers.contains_key(id));
         Ok(())
     }
 
@@ -834,10 +1039,6 @@ impl Worker {
             };
             let mut items = Vec::new();
             for _ in 0..50 {
-                if self.peers.len() >= 2000 {
-                    self.dialogs_done[index] = true;
-                    break;
-                }
                 let Some(dialog) = iter.next().await? else {
                     self.dialogs_done[index] = true;
                     break;
@@ -850,7 +1051,12 @@ impl Worker {
                 ) else {
                     continue;
                 };
+                if self.dialog_cache.len() >= 2000 && !self.dialog_cache.contains_key(&item.id) {
+                    self.dialogs_done[index] = true;
+                    break;
+                }
                 item.archived = index == 1;
+                self.unresolved_peers.remove(&item.id);
                 self.peers.insert(item.id, dialog.peer_ref());
                 if let grammers_client::tl::enums::Dialog::Dialog(raw) = &dialog.raw
                     && let (grammers_client::tl::enums::Peer::Channel(channel), Some(pts)) =
@@ -877,6 +1083,23 @@ impl Worker {
 
     async fn command(&mut self, command: Command, events: &mut Events) -> Result<()> {
         match command {
+            Command::SendMedia { chat, origin } if self.ready => {
+                let source = self
+                    .media_source(origin)
+                    .ok_or("Медиа больше нет в списке. Обнови его")?;
+                let input = source.input_message();
+                let peer = *self.peers.get(&chat).ok_or("Диалог ещё не загружен")?;
+                let message = self.client.send_message(peer, input).await?;
+                // A server ACK precedes any fallible local storage; never invite a duplicate send.
+                self.remember_media(&message);
+                self.dirty_peers.insert(chat);
+                self.archive
+                    .record(&message_record(&message)?, self.settings.keep_edits)
+                    .map_err(|error| {
+                        format!("Медиа отправлено, но локальная запись не сохранена: {error}")
+                    })?;
+                self.history(events).await?;
+            }
             Command::Qr { generation } if !self.ready => {
                 self.qr_generation = Some(generation);
                 self.login = None;
@@ -958,6 +1181,13 @@ impl Worker {
             Command::Archive { chat, archived } if self.ready => {
                 let peer = *self.peers.get(&chat).ok_or("Диалог ещё не загружен")?;
                 folders::set_archived(&self.client, peer, archived).await?;
+                self.unresolved_peers.remove(&chat);
+                if let Some(dialog) = self.dialog_cache.get_mut(&chat) {
+                    dialog.archived = archived;
+                    events
+                        .send(Event::DialogMetadata(vec![dialog.clone()]))
+                        .await;
+                }
                 self.dirty_peers.insert(chat);
                 self.refresh_metadata(events).await?;
             }
@@ -967,6 +1197,14 @@ impl Worker {
                 before,
             } if self.ready => {
                 let peer = *self.peers.get(&chat).ok_or("Диалог ещё не загружен")?;
+                let cached_ids: HashSet<_> = self
+                    .archive
+                    .messages_before(chat, MESSAGE_WINDOW, before)?
+                    .into_iter()
+                    .map(|message| message.id)
+                    .collect();
+                self.media_sources
+                    .retain(|(source_chat, id), _| *source_chat == chat && cached_ids.contains(id));
                 self.view = Some(View {
                     chat,
                     request,
@@ -981,7 +1219,10 @@ impl Worker {
                     .limit(50);
                 let mut max_id = 0;
                 let mut min_id = None;
+                let mut hydrated = HashSet::new();
                 while let Some(message) = iter.next().await? {
+                    hydrated.insert(message.id());
+                    self.remember_media(&message);
                     max_id = max_id.max(message.id());
                     min_id = Some(min_id.map_or(message.id(), |id: i32| id.min(message.id())));
                     self.archive
@@ -990,6 +1231,20 @@ impl Worker {
                 if let Some(view) = self.view.as_mut() {
                     view.next_before = min_id;
                 }
+                self.history(events).await?;
+                let cached = self.archive.messages_before(chat, MESSAGE_WINDOW, before)?;
+                let missing = media_hydration_ids(&cached, &hydrated, &self.media_sources);
+                let hydration = async {
+                    for ids in missing.chunks(100) {
+                        let messages = self.client.get_messages_by_id(peer, ids).await?;
+                        for message in messages.into_iter().flatten() {
+                            self.remember_media(&message);
+                        }
+                    }
+                    Ok::<(), grammers_client::InvocationError>(())
+                };
+                // Refresh lightweight references for cached rows; file bytes remain on demand.
+                let _ = tokio::time::timeout(Duration::from_secs(10), hydration).await;
                 self.history(events).await?;
                 if before.is_none() {
                     self.read(peer, max_id).await?;
@@ -1059,6 +1314,14 @@ impl Worker {
         }) = self.view
         {
             let messages = self.archive.messages_before(chat, MESSAGE_WINDOW, before)?;
+            let media = messages
+                .iter()
+                .filter_map(|m| {
+                    self.media_sources
+                        .get(&(chat, m.id))
+                        .map(|source| (m.id, source.item()))
+                })
+                .collect();
             let next_before = older_cursor(next_before, &messages);
             events
                 .send(Event::History {
@@ -1068,6 +1331,13 @@ impl Worker {
                     next_before,
                 })
                 .await;
+            events
+                .send(Event::MessageMedia {
+                    chat,
+                    request,
+                    items: media,
+                })
+                .await;
         }
         Ok(())
     }
@@ -1075,6 +1345,7 @@ impl Worker {
     async fn update(&mut self, update: Update, events: &mut Events) -> Result<bool> {
         match update {
             Update::NewMessage(message) | Update::MessageEdited(message) => {
+                self.remember_media(&message);
                 let mut record = message_record(&message)?;
                 record.sequence = match &message.raw {
                     grammers_client::tl::enums::Update::NewMessage(u) => u.pts,
@@ -1094,6 +1365,7 @@ impl Worker {
                     )
                     .await??;
                     if let Some(Some(latest)) = fresh.into_iter().next() {
+                        self.remember_media(&latest);
                         let mut latest = message_record(&latest)?;
                         if latest.text != record.text && self.settings.keep_edits {
                             self.archive.observe_old_version(&record)?;
@@ -1124,11 +1396,21 @@ impl Worker {
                             dialog.date = record.timestamp;
                         }
                         dialog.name = peer.name().unwrap_or("Диалог").to_owned();
-                        events
-                            .send(Event::DialogMetadata(vec![dialog.clone()]))
-                            .await;
+                        if !self.unresolved_peers.contains(&record.chat_id) {
+                            events
+                                .send(Event::DialogMetadata(vec![dialog.clone()]))
+                                .await;
+                        }
                     } else {
                         // Resolve the authoritative folder/unread state before exposing a new chat.
+                        if self.unresolved_peers.is_empty() {
+                            self.dialogs = [
+                                Some(self.client.iter_dialogs().folder_id(0)),
+                                Some(self.client.iter_dialogs().folder_id(1)),
+                            ];
+                            self.dialogs_done = [false, false];
+                        }
+                        self.unresolved_peers.insert(record.chat_id);
                         self.dialog_cache.insert(
                             record.chat_id,
                             Dialog {
@@ -1171,6 +1453,18 @@ impl Worker {
                         self.metadata_dirty = true
                     }
                     folders::MetadataChange::Peers(ids) => self.dirty_peers.extend(ids),
+                    folders::MetadataChange::Archive(moves) => {
+                        let mut changed = Vec::new();
+                        for (id, archived) in moves {
+                            self.unresolved_peers.remove(&id);
+                            self.dirty_peers.insert(id);
+                            if let Some(dialog) = self.dialog_cache.get_mut(&id) {
+                                dialog.archived = archived;
+                                changed.push(dialog.clone());
+                            }
+                        }
+                        events.send(Event::DialogMetadata(changed)).await;
+                    }
                     folders::MetadataChange::None => {}
                 }
                 Ok(false)
@@ -1183,6 +1477,20 @@ impl Worker {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_history_beyond_the_server_page_gets_media_references_without_resurrecting_deletions()
+    {
+        let mut messages: Vec<_> = (1..=300)
+            .map(|id| crate::model::fixture(1, None, id, "cached caption"))
+            .collect();
+        messages[69].deleted = true;
+        let fresh: HashSet<_> = (1..=50).collect();
+        let missing = media_hydration_ids(&messages, &fresh, &HashMap::new());
+        assert_eq!(missing.len(), 249);
+        assert!(missing.contains(&51) && missing.contains(&300));
+        assert!(!missing.contains(&1) && !missing.contains(&70));
+    }
 
     #[tokio::test]
     async fn qr_notification_bridge_preserves_every_original_update() {
@@ -1366,6 +1674,10 @@ mod tests {
             ready: false,
             bootstrap: false,
             last_acked: None,
+            media_sources: HashMap::new(),
+            unresolved_peers: HashSet::new(),
+            media_catalogs: HashMap::new(),
+            sticker_sets: Vec::new(),
         };
         let (sender, mut receiver) = mpsc::channel(2);
         let mut events = Events {
@@ -1380,6 +1692,23 @@ mod tests {
             Some(Event::Stage(Stage::Ready))
         ));
     }
+}
+
+fn media_hydration_ids(
+    messages: &[Message],
+    hydrated: &HashSet<i32>,
+    sources: &HashMap<(i64, i32), crate::media::MediaSource>,
+) -> Vec<i32> {
+    messages
+        .iter()
+        .filter(|message| {
+            !message.deleted
+                && !hydrated.contains(&message.id)
+                && !sources.contains_key(&(message.chat_id, message.id))
+        })
+        .take(MESSAGE_WINDOW)
+        .map(|message| message.id)
+        .collect()
 }
 
 fn message_record(message: &TelegramMessage) -> Result<Message> {
@@ -1400,7 +1729,10 @@ fn message_record(message: &TelegramMessage) -> Result<Message> {
         sequence: 0,
         outgoing: message.outgoing(),
         text: if message.text().is_empty() {
-            "[Медиа или служебное сообщение — просмотр пока недоступен]".into()
+            crate::media::from_message(message).map_or_else(
+                || "[Служебное сообщение]".into(),
+                |source| format!("[{}]", source.item().kind.label()),
+            )
         } else {
             message.text().to_owned()
         },
