@@ -1,7 +1,7 @@
 use crate::{
     archive::{Archive, Result},
     folders::{self, ChatFolder, NotifyDefaults},
-    model::{MESSAGE_WINDOW, Message, older_cursor},
+    model::{MESSAGE_WINDOW, Message, MessagePresentation, older_cursor},
     network::connection_proxy,
     policy::{ReadRequest, Settings, presence_request, read_request},
     qr::LoginQr,
@@ -115,6 +115,16 @@ pub enum MediaOrigin {
 }
 
 pub enum Command {
+    Profile {
+        chat: i64,
+        token: u64,
+    },
+    Shared {
+        chat: i64,
+        kind: crate::profile_info::SharedKind,
+        before: Option<i32>,
+        token: u64,
+    },
     MediaImage {
         origin: MediaOrigin,
         token: u64,
@@ -125,6 +135,7 @@ pub enum Command {
     SendMedia {
         chat: i64,
         origin: MediaOrigin,
+        reply_to: Option<i32>,
     },
     PlayMedia {
         origin: MediaOrigin,
@@ -158,6 +169,17 @@ pub enum Command {
         chat: i64,
         nonce: u64,
         text: String,
+        reply_to: Option<i32>,
+    },
+    Forward {
+        source: i64,
+        id: i32,
+        destination: i64,
+        nonce: u64,
+    },
+    ReadVisible {
+        chat: i64,
+        max_id: i32,
     },
     Edits {
         chat: i64,
@@ -166,7 +188,25 @@ pub enum Command {
 }
 
 pub enum Event {
+    Profile {
+        chat: i64,
+        token: u64,
+        result: std::result::Result<Box<crate::profile_info::Info>, String>,
+    },
+    Shared {
+        chat: i64,
+        token: u64,
+        items: std::result::Result<Vec<(Message, Option<crate::media::MediaItem>)>, String>,
+        next_before: Option<i32>,
+    },
     ChatSync(Option<String>),
+    Forwarded {
+        nonce: u64,
+    },
+    MediaSent {
+        chat: i64,
+        reply_to: Option<i32>,
+    },
     MessageMedia {
         chat: i64,
         request: u64,
@@ -431,6 +471,7 @@ async fn run_connection(
         notify_defaults: NotifyDefaults::default(),
         folders_dirty: false,
         metadata_dirty: false,
+        pins_dirty: true,
         dirty_peers: HashSet::new(),
         self_id: 0,
         view: None,
@@ -441,6 +482,8 @@ async fn run_connection(
         bootstrap: false,
         last_acked: None,
         media_sources: HashMap::new(),
+        shared_sources: HashMap::new(),
+        shared_token: 0,
         unresolved_peers: HashSet::new(),
         media_catalogs: HashMap::new(),
         sticker_sets: Vec::new(),
@@ -582,6 +625,8 @@ async fn update_pump(
 struct Worker {
     unresolved_peers: HashSet<i64>,
     media_sources: HashMap<(i64, i32), crate::media::MediaSource>,
+    shared_sources: HashMap<(i64, i32), crate::media::MediaSource>,
+    shared_token: u64,
     media_catalogs: HashMap<crate::media::CatalogKind, Vec<crate::media::MediaSource>>,
     sticker_sets: Vec<crate::media::StickerSetInfo>,
     session: Arc<ProtectedSession>,
@@ -595,6 +640,7 @@ struct Worker {
     notify_defaults: NotifyDefaults,
     folders_dirty: bool,
     metadata_dirty: bool,
+    pins_dirty: bool,
     dirty_peers: HashSet<i64>,
     self_id: i64,
     view: Option<View>,
@@ -607,6 +653,11 @@ struct Worker {
 }
 
 enum MediaJob {
+    Shared {
+        chat: i64,
+        token: u64,
+        result: std::result::Result<Vec<TelegramMessage>, String>,
+    },
     Event(Event),
     Catalog(
         crate::media::CatalogKind,
@@ -618,7 +669,10 @@ enum MediaJob {
 impl Worker {
     fn media_source(&self, origin: MediaOrigin) -> Option<&crate::media::MediaSource> {
         match origin {
-            MediaOrigin::Message { chat, id } => self.media_sources.get(&(chat, id)),
+            MediaOrigin::Message { chat, id } => self
+                .media_sources
+                .get(&(chat, id))
+                .or_else(|| self.shared_sources.get(&(chat, id))),
             MediaOrigin::Catalog { kind, id } => self
                 .media_catalogs
                 .get(&kind)?
@@ -640,7 +694,12 @@ impl Worker {
             self.media_sources.insert(key, source);
         }
         while self.media_sources.len() > MESSAGE_WINDOW {
-            if let Some(key) = self.media_sources.keys().min_by_key(|(_, id)| *id).copied() {
+            let key = if self.view.is_some_and(|v| v.before.is_some()) {
+                self.media_sources.keys().max_by_key(|(_, id)| *id).copied()
+            } else {
+                self.media_sources.keys().min_by_key(|(_, id)| *id).copied()
+            };
+            if let Some(key) = key {
                 self.media_sources.remove(&key);
             }
         }
@@ -768,6 +827,7 @@ impl Worker {
                 .ok()
                 .and_then(|r| r.ok())
                 .unwrap_or_default();
+                let _ = self.refresh_pins(events).await;
                 match tokio::time::timeout(Duration::from_secs(20), self.dialog_page(events)).await
                 {
                     Ok(Ok(())) => {}
@@ -795,6 +855,36 @@ impl Worker {
                 }
                 command = commands.recv() => {
                     let Some(command) = command else { return Ok(false); };
+                    if let Command::Profile {chat,token} = &command {
+                        let (chat,token)=(*chat,*token);
+                        if let Some(peer)=self.peers.get(&chat).copied().filter(|_|self.ready && media_jobs.len()<2) {
+                            let client=self.client.clone();
+                            media_jobs.spawn(async move {
+                                let result=tokio::time::timeout(Duration::from_secs(20),crate::profile_info::fetch(&client,peer)).await
+                                    .map_err(|_|"Telegram не ответил вовремя. Обнови профиль".to_owned()).and_then(|r|r.map(Box::new).map_err(|e|e.to_string()));
+                                MediaJob::Event(Event::Profile {chat,token,result})
+                            });
+                        } else {events.send(Event::Profile {chat,token,result:Err("Дождись завершения загрузки и обнови профиль".into())}).await;}
+                        continue;
+                    }
+                    if let Command::Shared {chat,kind,before,token} = &command {
+                        let (chat,kind,before,token)=(*chat,*kind,*before,*token);
+                        self.shared_token=token;
+                        if before.is_none() {self.shared_sources.clear();}
+                        if let Some(peer)=self.peers.get(&chat).copied().filter(|_|self.ready && media_jobs.len()<2) {
+                            let client=self.client.clone();
+                            media_jobs.spawn(async move {
+                                let result=tokio::time::timeout(Duration::from_secs(20),async {
+                                    let mut iter=client.search_messages(peer).filter(kind.filter()).offset_id(before.unwrap_or(0)).limit(50);
+                                    let mut messages=Vec::new();
+                                    while let Some(message)=iter.next().await? {messages.push(message);}
+                                    Ok::<_,grammers_client::InvocationError>(messages)
+                                }).await.map_err(|_|"Медиа не загрузились вовремя".to_owned()).and_then(|r|r.map_err(|e|e.to_string()));
+                                MediaJob::Shared {chat,token,result}
+                            });
+                        } else {events.send(Event::Shared {chat,token,items:Err("Дождись завершения загрузки и повтори".into()),next_before:None}).await;}
+                        continue;
+                    }
                     if let Command::MediaCatalog(kind) = &command {
                         let kind=*kind;
                         if self.ready && media_jobs.len()<2 {
@@ -850,9 +940,10 @@ impl Worker {
                         continue;
                     }
                     let qr = match &command { Command::Qr { generation } => Some(*generation), _ => None };
+                    let background_read = matches!(&command, Command::ReadVisible {..});
                     let sent = match &command { Command::Send {chat,nonce,..} => Some((*chat,*nonce)), _ => None };
-                    let media_send=matches!(&command,Command::SendMedia {..});
-                    let result = tokio::time::timeout(Duration::from_secs(30), self.command(command, events)).await;
+                    let media_send=matches!(&command,Command::SendMedia {..}|Command::Forward {..});
+                    let result = tokio::time::timeout(Duration::from_secs(30), self.command(command, events, configuration)).await;
                     if let Some(generation) = qr.filter(|_| !matches!(&result, Ok(Ok(())))) {
                         events.send(Event::QrError { generation }).await;
                     } else { match result {
@@ -861,7 +952,7 @@ impl Worker {
                         _ => {}
                     }}
                     if let Some((chat,nonce)) = sent && self.last_acked != Some((chat,nonce)) { events.send(Event::Sent {chat,nonce,success:false}).await; }
-                    events.send(Event::Finished).await;
+                    if !background_read { events.send(Event::Finished).await; }
                 }
                 avatar=avatars.join_next(), if !avatars.is_empty()=> {
                     if let Some(Ok((chat,photo,bytes)))=avatar { events.send(Event::Avatar {chat,photo,bytes}).await; }
@@ -870,6 +961,27 @@ impl Worker {
                     if let Some(Ok(result)) = media {
                         match result {
                             MediaJob::Event(event)=>events.send(event).await,
+                            MediaJob::Shared {chat,token,result}=> {
+                                if token!=self.shared_token {continue;}
+                                let mut next_before=None;
+                                let items=result.and_then(|messages| {
+                                    if messages.len()==50 {next_before=messages.iter().map(|m|m.id()).min();}
+                                    let mut items=Vec::new();
+                                    for message in messages {
+                                        let source=crate::media::from_message(&message);
+                                        let item=source.as_ref().map(|s|s.item());
+                                        if let Some(source)=source {self.shared_sources.insert((chat,message.id()),source);}
+                                        items.push((message_record(&message).map_err(|e|e.to_string())?,item));
+                                    }
+                                    Ok(items)
+                                });
+                                while self.shared_sources.len()>150 {
+                                    let Some(key)=self.shared_sources.keys().max_by_key(|(_,id)|*id).copied() else {break;};
+                                    self.shared_sources.remove(&key);
+                                }
+                                events.send(Event::Shared {chat,token,items,next_before}).await;
+                            }
+
                             MediaJob::Sets(result)=> {
                                 if let Ok(sets)=&result {self.sticker_sets=sets.clone();}
                                 events.send(Event::StickerSets(result)).await;
@@ -916,7 +1028,7 @@ impl Worker {
                     if self.folders_dirty && !matches!(tokio::time::timeout(Duration::from_secs(10), self.refresh_folders(events)).await, Ok(Ok(()))) {
                         events.send(Event::Status("Не удалось обновить папки. Повторим автоматически".into())).await;
                     }
-                    if self.metadata_dirty || !self.dirty_peers.is_empty() {
+                    if self.metadata_dirty || self.pins_dirty || !self.dirty_peers.is_empty() {
                         match tokio::time::timeout(Duration::from_secs(15), self.refresh_metadata(events)).await {
                             Ok(Ok(())) => {events.send(Event::ChatSync(None)).await;},
                             result => {
@@ -989,21 +1101,12 @@ impl Worker {
             {
                 self.notify_defaults = defaults;
             }
-            for index in 0..2 {
-                if let Ok(Ok(pins)) = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    folders::fetch_pin_order(&self.client, index),
-                )
-                .await
-                {
-                    for (order, id) in pins.into_iter().enumerate() {
-                        if let Some(dialog) = self.dialog_cache.get_mut(&id) {
-                            dialog.pin_order = order;
-                        }
-                    }
-                }
-            }
         }
+        let pins = if all || self.pins_dirty {
+            self.refresh_pins(events).await
+        } else {
+            Ok(())
+        };
         let items: Vec<_> = self
             .dialog_cache
             .values()
@@ -1026,6 +1129,73 @@ impl Worker {
         }
         self.dirty_peers
             .retain(|id| self.dialog_cache.contains_key(id) && self.peers.contains_key(id));
+        pins
+    }
+
+    fn remember_dialog(
+        &mut self,
+        dialog: grammers_client::peer::Dialog,
+        archived: bool,
+        pin_order: Option<usize>,
+    ) -> Result<Option<Dialog>> {
+        let Some(mut item) = Dialog::from_telegram(
+            &dialog,
+            unix_now(),
+            self.dialog_cache.len(),
+            &self.notify_defaults,
+        ) else {
+            return Ok(None);
+        };
+        if !item.apply_list_folder(&dialog.raw, archived, pin_order) {
+            return Ok(None);
+        }
+        if self.dialog_cache.len() >= 2000 && !self.dialog_cache.contains_key(&item.id) {
+            return Ok(None);
+        }
+        self.unresolved_peers.remove(&item.id);
+        self.peers.insert(item.id, dialog.peer_ref());
+        if let grammers_client::tl::enums::Dialog::Dialog(raw) = &dialog.raw
+            && let (grammers_client::tl::enums::Peer::Channel(channel), Some(pts)) =
+                (&raw.peer, raw.pts)
+        {
+            self.session.flush()?;
+            self.archive
+                .register_channel_baseline(channel.channel_id, pts)?;
+        }
+        self.dialog_cache.insert(item.id, item.clone());
+        Ok(Some(item))
+    }
+
+    async fn refresh_pins(&mut self, events: &mut Events) -> Result<()> {
+        self.pins_dirty = true;
+        for folder in 0..2 {
+            let pins = tokio::time::timeout(
+                Duration::from_secs(4),
+                self.client.get_pinned_dialogs(folder),
+            )
+            .await??;
+            let ids: HashSet<_> = pins
+                .iter()
+                .map(|d| d.peer_id().bot_api_dialog_id_unchecked())
+                .collect();
+            let mut changed = Vec::new();
+            for dialog in self
+                .dialog_cache
+                .values_mut()
+                .filter(|d| d.archived == (folder == 1) && d.pinned && !ids.contains(&d.id))
+            {
+                dialog.pinned = false;
+                self.dirty_peers.insert(dialog.id);
+                changed.push(dialog.clone());
+            }
+            for (order, dialog) in pins.into_iter().enumerate() {
+                if let Some(item) = self.remember_dialog(dialog, folder == 1, Some(order))? {
+                    changed.push(item);
+                }
+            }
+            events.send(Event::DialogMetadata(changed)).await;
+        }
+        self.pins_dirty = false;
         Ok(())
     }
 
@@ -1038,37 +1208,22 @@ impl Worker {
                 continue;
             };
             let mut items = Vec::new();
+            let mut page = Vec::new();
             for _ in 0..50 {
                 let Some(dialog) = iter.next().await? else {
                     self.dialogs_done[index] = true;
                     break;
                 };
-                let Some(mut item) = Dialog::from_telegram(
-                    &dialog,
-                    unix_now(),
-                    self.dialog_cache.len(),
-                    &self.notify_defaults,
-                ) else {
-                    continue;
-                };
-                if self.dialog_cache.len() >= 2000 && !self.dialog_cache.contains_key(&item.id) {
-                    self.dialogs_done[index] = true;
-                    break;
+                page.push(dialog);
+            }
+            for dialog in page {
+                if let Some(item) = self.remember_dialog(dialog, index == 1, None)? {
+                    items.push(item);
                 }
-                item.archived = index == 1;
-                self.unresolved_peers.remove(&item.id);
-                self.peers.insert(item.id, dialog.peer_ref());
-                if let grammers_client::tl::enums::Dialog::Dialog(raw) = &dialog.raw
-                    && let (grammers_client::tl::enums::Peer::Channel(channel), Some(pts)) =
-                        (&raw.peer, raw.pts)
-                {
-                    self.session.flush()?;
-                    self.archive
-                        .register_channel_baseline(channel.channel_id, pts)?;
-                }
-                self.dialog_cache.insert(item.id, item.clone());
-                items.push(item);
                 // Dialog previews are display-only; they may be stale and never enter the archive.
+            }
+            if self.dialog_cache.len() >= 2000 {
+                self.dialogs_done = [true, true];
             }
             events
                 .send(Event::Dialogs {
@@ -1081,15 +1236,28 @@ impl Worker {
         Ok(())
     }
 
-    async fn command(&mut self, command: Command, events: &mut Events) -> Result<()> {
+    async fn command(
+        &mut self,
+        command: Command,
+        events: &mut Events,
+        configuration: &watch::Receiver<Control>,
+    ) -> Result<()> {
         match command {
-            Command::SendMedia { chat, origin } if self.ready => {
+            Command::SendMedia {
+                chat,
+                origin,
+                reply_to,
+            } if self.ready => {
                 let source = self
                     .media_source(origin)
                     .ok_or("Медиа больше нет в списке. Обнови его")?;
-                let input = source.input_message();
+                if reply_to.is_some_and(|id| id <= 0) {
+                    return Err("Некорректное сообщение для ответа".into());
+                }
+                let input = source.input_message().reply_to(reply_to);
                 let peer = *self.peers.get(&chat).ok_or("Диалог ещё не загружен")?;
                 let message = self.client.send_message(peer, input).await?;
+                events.send(Event::MediaSent { chat, reply_to }).await;
                 // A server ACK precedes any fallible local storage; never invite a duplicate send.
                 self.remember_media(&message);
                 self.dirty_peers.insert(chat);
@@ -1181,6 +1349,7 @@ impl Worker {
             Command::Archive { chat, archived } if self.ready => {
                 let peer = *self.peers.get(&chat).ok_or("Диалог ещё не загружен")?;
                 folders::set_archived(&self.client, peer, archived).await?;
+                self.pins_dirty = true;
                 self.unresolved_peers.remove(&chat);
                 if let Some(dialog) = self.dialog_cache.get_mut(&chat) {
                     dialog.archived = archived;
@@ -1203,8 +1372,9 @@ impl Worker {
                     .into_iter()
                     .map(|message| message.id)
                     .collect();
-                self.media_sources
-                    .retain(|(source_chat, id), _| *source_chat == chat && cached_ids.contains(id));
+                self.media_sources.retain(|(source_chat, id), _| {
+                    *source_chat == chat && (before.is_some() || cached_ids.contains(id))
+                });
                 self.view = Some(View {
                     chat,
                     request,
@@ -1232,6 +1402,9 @@ impl Worker {
                     view.next_before = min_id;
                 }
                 self.history(events).await?;
+                if before.is_none() {
+                    self.read(peer, max_id, events, configuration).await?;
+                }
                 let cached = self.archive.messages_before(chat, MESSAGE_WINDOW, before)?;
                 let missing = media_hydration_ids(&cached, &hydrated, &self.media_sources);
                 let hydration = async {
@@ -1239,23 +1412,41 @@ impl Worker {
                         let messages = self.client.get_messages_by_id(peer, ids).await?;
                         for message in messages.into_iter().flatten() {
                             self.remember_media(&message);
+                            self.archive.record_snapshot(
+                                &message_record(&message)?,
+                                self.settings.keep_edits,
+                            )?;
                         }
                     }
-                    Ok::<(), grammers_client::InvocationError>(())
+                    Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
                 };
                 // Refresh lightweight references for cached rows; file bytes remain on demand.
                 let _ = tokio::time::timeout(Duration::from_secs(10), hydration).await;
                 self.history(events).await?;
-                if before.is_none() {
-                    self.read(peer, max_id).await?;
-                }
             }
-            Command::Send { chat, nonce, text } if self.ready => {
+            Command::Send {
+                chat,
+                nonce,
+                text,
+                reply_to,
+            } if self.ready => {
                 if text.trim().is_empty() || text.chars().count() > 4096 {
                     return Err("Сообщение должно содержать от 1 до 4096 символов".into());
                 }
+                if reply_to.is_some_and(|id| id <= 0) {
+                    return Err("Некорректное сообщение для ответа".into());
+                }
                 let peer = *self.peers.get(&chat).ok_or("Диалог ещё не загружен")?;
-                let message = self.client.send_message(peer, text.as_str()).await?;
+                let message = self
+                    .client
+                    .send_message(
+                        peer,
+                        grammers_client::message::InputMessage::new()
+                            .text(text)
+                            .reply_to(reply_to),
+                    )
+                    .await?;
+                self.remember_media(&message);
                 self.last_acked = Some((chat, nonce));
                 events
                     .send(Event::Sent {
@@ -1275,6 +1466,44 @@ impl Worker {
                     })?;
                 }
             }
+            Command::ReadVisible { chat, max_id } if self.ready => {
+                if self
+                    .view
+                    .is_some_and(|v| v.chat == chat && v.before.is_none())
+                {
+                    let peer = *self.peers.get(&chat).ok_or("Диалог ещё не загружен")?;
+                    self.read(peer, max_id, events, configuration).await?;
+                    self.refresh_metadata(events).await?;
+                }
+            }
+            Command::Forward {
+                source,
+                id,
+                destination,
+                nonce,
+            } if self.ready => {
+                if id <= 0 {
+                    return Err("Некорректное сообщение для пересылки".into());
+                }
+                let from = *self
+                    .peers
+                    .get(&source)
+                    .ok_or("Исходный чат ещё не загружен")?;
+                let to = *self
+                    .peers
+                    .get(&destination)
+                    .ok_or("Чат получателя ещё не загружен")?;
+                let messages = self.client.forward_messages(to, &[id], from).await?;
+                events.send(Event::Forwarded { nonce }).await;
+                self.dirty_peers.insert(destination);
+                for message in messages.into_iter().flatten() {
+                    self.remember_media(&message);
+                    self.archive
+                        .record(&message_record(&message)?, self.settings.keep_edits)
+                        .map_err(|e| format!("Переслано, но локальная запись не сохранена: {e}"))?;
+                }
+                self.history(events).await?;
+            }
             Command::Edits { chat, id } if self.ready => {
                 events
                     .send(Event::Edits {
@@ -1289,8 +1518,15 @@ impl Worker {
         Ok(())
     }
 
-    async fn read(&mut self, peer: PeerRef, max_id: i32) -> Result<()> {
-        match read_request(self.settings, peer, max_id) {
+    async fn read(
+        &mut self,
+        peer: PeerRef,
+        max_id: i32,
+        events: &mut Events,
+        configuration: &watch::Receiver<Control>,
+    ) -> Result<()> {
+        let settings = configuration.borrow().settings;
+        match read_request(settings, peer, max_id) {
             Some(ReadRequest::Chat(request)) => {
                 self.client.invoke(&request).await?;
             }
@@ -1301,6 +1537,24 @@ impl Worker {
         }
         if let Some(chat) = peer.id.bot_api_dialog_id() {
             self.dirty_peers.insert(chat);
+            if self.dialog_cache.get(&chat).is_some_and(|d| d.unread_mark) {
+                self.client
+                    .invoke(
+                        &grammers_client::tl::functions::messages::MarkDialogUnread {
+                            unread: false,
+                            parent_peer: None,
+                            peer: grammers_client::tl::types::InputDialogPeer { peer: peer.into() }
+                                .into(),
+                        },
+                    )
+                    .await?;
+            }
+            if let Some(dialog) = self.dialog_cache.get_mut(&chat) {
+                dialog.read_ack(max_id);
+                events
+                    .send(Event::DialogMetadata(vec![dialog.clone()]))
+                    .await;
+            }
         }
         Ok(())
     }
@@ -1394,6 +1648,7 @@ impl Worker {
                         if record.timestamp >= dialog.date {
                             dialog.preview.clone_from(&record.text);
                             dialog.date = record.timestamp;
+                            dialog.top_message = dialog.top_message.max(record.id);
                         }
                         dialog.name = peer.name().unwrap_or("Диалог").to_owned();
                         if !self.unresolved_peers.contains(&record.chat_id) {
@@ -1403,6 +1658,7 @@ impl Worker {
                         }
                     } else {
                         // Resolve the authoritative folder/unread state before exposing a new chat.
+                        self.pins_dirty = true;
                         if self.unresolved_peers.is_empty() {
                             self.dialogs = [
                                 Some(self.client.iter_dialogs().folder_id(0)),
@@ -1454,6 +1710,7 @@ impl Worker {
                     }
                     folders::MetadataChange::Peers(ids) => self.dirty_peers.extend(ids),
                     folders::MetadataChange::Archive(moves) => {
+                        self.pins_dirty = true;
                         let mut changed = Vec::new();
                         for (id, archived) in moves {
                             self.unresolved_peers.remove(&id);
@@ -1665,6 +1922,7 @@ mod tests {
             notify_defaults: NotifyDefaults::default(),
             folders_dirty: false,
             metadata_dirty: false,
+            pins_dirty: true,
             dirty_peers: HashSet::new(),
             self_id: 0,
             view: None,
@@ -1675,6 +1933,8 @@ mod tests {
             bootstrap: false,
             last_acked: None,
             media_sources: HashMap::new(),
+            shared_sources: HashMap::new(),
+            shared_token: 0,
             unresolved_peers: HashSet::new(),
             media_catalogs: HashMap::new(),
             sticker_sets: Vec::new(),
@@ -1690,6 +1950,25 @@ mod tests {
         assert!(matches!(
             receiver.recv().await,
             Some(Event::Stage(Stage::Ready))
+        ));
+        worker.settings.ghost = false;
+        let (control, live) = watch::channel(Control {
+            settings: worker.settings,
+            generation: 0,
+        });
+        control.send_modify(|c| c.settings.ghost = true);
+        let peer = PeerRef {
+            id: grammers_session::types::PeerId::user(42).unwrap(),
+            auth: grammers_session::types::PeerAuth::from_hash(1),
+        };
+        // Turning Ghost on during history loading must suppress the later read, without any RPC.
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                worker.read(peer, 10, &mut events, &live)
+            )
+            .await,
+            Ok(Ok(()))
         ));
     }
 }
@@ -1738,7 +2017,52 @@ fn message_record(message: &TelegramMessage) -> Result<Message> {
         },
         deleted: false,
         edits: 0,
+        presentation: message_presentation(message),
     })
+}
+
+fn message_presentation(message: &TelegramMessage) -> MessagePresentation {
+    use grammers_client::tl;
+    let sender = message
+        .sender()
+        .and_then(|peer| peer.name())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if message.outgoing() {
+                "Вы".into()
+            } else {
+                "Участник".into()
+            }
+        });
+    let (reply_chat, signature) = match &message.raw {
+        tl::enums::Message::Message(raw) => (
+            match &raw.reply_to {
+                Some(tl::enums::MessageReplyHeader::Header(h)) => {
+                    h.reply_to_peer_id.as_ref().map(|p| {
+                        grammers_session::types::PeerId::from(p).bot_api_dialog_id_unchecked()
+                    })
+                }
+                _ => None,
+            },
+            raw.post_author.clone(),
+        ),
+        _ => (None, None),
+    };
+    MessagePresentation {
+        sender_id: message.sender_id().and_then(|id| id.bot_api_dialog_id()),
+        sender: signature.unwrap_or(sender).chars().take(128).collect(),
+        reply_to: message.reply_to_message_id(),
+        reply_chat,
+        forwarded_from: message
+            .forward_header()
+            .map(|tl::enums::MessageFwdHeader::Header(h)| {
+                h.from_name
+                    .unwrap_or_else(|| "Пересланное сообщение".into())
+                    .chars()
+                    .take(128)
+                    .collect()
+            }),
+    }
 }
 
 fn unix_now() -> i64 {

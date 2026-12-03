@@ -35,6 +35,8 @@ pub struct Dialog {
     pub saved_messages: bool,
     pub status: String,
     pub read_outbox_max: i32,
+    pub read_inbox_max: i32,
+    pub top_message: i32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -294,6 +296,34 @@ impl NotifyDefaults {
 }
 
 impl Dialog {
+    pub fn read_ack(&mut self, max_id: i32) {
+        self.read_inbox_max = self.read_inbox_max.max(max_id);
+        if self.top_message > 0 && max_id >= self.top_message {
+            self.unread = 0;
+        }
+        self.unread_mark = false;
+    }
+    pub fn apply_list_folder(
+        &mut self,
+        raw: &tl::enums::Dialog,
+        archived: bool,
+        pin_order: Option<usize>,
+    ) -> bool {
+        // GetDialogs can prepend global pins; only GetPinnedDialogs establishes their scope.
+        if pin_order.is_none() && matches!(raw, tl::enums::Dialog::Dialog(d) if d.pinned) {
+            return false;
+        }
+        self.archived = match raw {
+            tl::enums::Dialog::Dialog(d) => d.folder_id.map_or(archived, |id| id == 1),
+            _ => archived,
+        };
+        if let Some(order) = pin_order {
+            self.pinned = true;
+            self.pin_order = order;
+        }
+        true
+    }
+
     pub fn from_telegram(
         dialog: &grammers_client::peer::Dialog,
         now: i64,
@@ -377,6 +407,8 @@ impl Dialog {
         };
         self.unread = d.unread_count.max(0) as u32;
         self.read_outbox_max = d.read_outbox_max_id;
+        self.read_inbox_max = d.read_inbox_max_id;
+        self.top_message = d.top_message;
         self.unread_mark = d.unread_mark;
         self.mentions = d.unread_mentions_count.max(0) as u32;
         self.pinned = d.pinned;
@@ -449,28 +481,6 @@ pub async fn set_archived(client: &Client, peer: PeerRef, archived: bool) -> Res
         })
         .await?;
     Ok(())
-}
-
-pub async fn fetch_pin_order(client: &Client, folder_id: i32) -> Result<Vec<i64>> {
-    if !matches!(folder_id, 0 | 1) {
-        return Err("Порядок закреплённых чатов доступен для основного списка и архива".into());
-    }
-    let tl::enums::messages::PeerDialogs::Dialogs(data) = client
-        .invoke(&tl::functions::messages::GetPinnedDialogs { folder_id })
-        .await?;
-    Ok(data
-        .dialogs
-        .into_iter()
-        .filter_map(|dialog| match dialog {
-            tl::enums::Dialog::Dialog(d) => {
-                Some(PeerId::from(&d.peer).bot_api_dialog_id_unchecked())
-            }
-            tl::enums::Dialog::Community(d) => {
-                Some(PeerId::channel_unchecked(d.community_id).bot_api_dialog_id_unchecked())
-            }
-            tl::enums::Dialog::Folder(_) => None,
-        })
-        .collect())
 }
 
 pub async fn save_folder(
@@ -1078,9 +1088,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mute_inheritance_expiry_and_archive_are_authoritative() {
-        let mut raw = tl::types::Dialog {
+    fn raw_dialog() -> tl::types::Dialog {
+        tl::types::Dialog {
             pinned: true,
             unread_mark: true,
             view_forum_as_messages: false,
@@ -1110,7 +1119,80 @@ mod tests {
             draft: None,
             folder_id: Some(1),
             ttl_period: None,
+        }
+    }
+
+    #[test]
+    fn pinned_main_chats_in_archive_response_keep_their_server_folder() {
+        let mut raw = raw_dialog();
+        raw.folder_id = Some(0);
+        let mut dialog = Dialog {
+            id: 42,
+            pinned: true,
+            ..Default::default()
         };
+        dialog.apply_list_folder(&raw.clone().into(), true, Some(0));
+        assert!(
+            !dialog.archived,
+            "an archive page cannot override an explicit main folder"
+        );
+        assert_eq!(sorted_dialogs(&[dialog.clone()], Scope::All, &[]).len(), 1);
+        assert!(sorted_dialogs(&[dialog.clone()], Scope::Archive, &[]).is_empty());
+        raw.folder_id = Some(1);
+        dialog.apply_list_folder(&raw.clone().into(), false, Some(0));
+        assert!(
+            dialog.archived,
+            "explicit archive membership wins over a main page"
+        );
+        raw.folder_id = None;
+        dialog.apply_list_folder(&raw.clone().into(), true, Some(0));
+        assert!(dialog.archived);
+        dialog.apply_list_folder(&raw.into(), false, Some(0));
+        assert!(!dialog.archived);
+    }
+
+    #[test]
+    fn unscoped_pinned_rows_cannot_move_a_main_chat_to_archive() {
+        let mut raw = raw_dialog();
+        raw.folder_id = None; // Telegram normally omits folder_id for the main list.
+        let mut dialog = Dialog::default();
+        assert!(!dialog.apply_list_folder(&raw.clone().into(), true, None));
+        assert!(!dialog.archived);
+        assert!(dialog.apply_list_folder(&raw.clone().into(), false, Some(2)));
+        assert!(!dialog.archived && dialog.pinned);
+        assert_eq!(dialog.pin_order, 2);
+        assert!(dialog.apply_list_folder(&raw.clone().into(), true, Some(0)));
+        assert!(dialog.archived);
+        raw.pinned = false;
+        assert!(dialog.apply_list_folder(&raw.into(), false, None));
+        assert!(!dialog.archived);
+    }
+
+    #[test]
+    fn read_ack_clears_only_the_acknowledged_top_and_never_a_newer_unread() {
+        let mut dialog = Dialog {
+            top_message: 10,
+            unread: 3,
+            unread_mark: true,
+            ..Default::default()
+        };
+        dialog.read_ack(9);
+        assert_eq!(dialog.unread, 3);
+        assert_eq!(dialog.read_inbox_max, 9);
+        assert!(!dialog.unread_mark);
+        dialog.read_ack(10);
+        assert_eq!(dialog.unread, 0);
+        dialog.top_message = 12;
+        dialog.unread = 2;
+        dialog.read_ack(10);
+        assert_eq!(dialog.unread, 2);
+        dialog.read_ack(12);
+        assert_eq!(dialog.unread, 0);
+    }
+
+    #[test]
+    fn mute_inheritance_expiry_and_archive_are_authoritative() {
+        let mut raw = raw_dialog();
         let defaults = NotifyDefaults {
             users: 200,
             ..Default::default()

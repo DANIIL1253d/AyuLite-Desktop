@@ -2,6 +2,22 @@ use serde::{Deserialize, Serialize};
 
 pub const MESSAGE_WINDOW: usize = 300;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessagePresentation {
+    pub sender_id: Option<i64>,
+    pub sender: String,
+    pub reply_to: Option<i32>,
+    pub reply_chat: Option<i64>,
+    pub forwarded_from: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyDraft {
+    pub id: i32,
+    pub author: String,
+    pub text: String,
+}
+
 pub fn older_cursor(server_min: Option<i32>, cached: &[Message]) -> Option<i32> {
     server_min.or_else(|| {
         if cached.len() == MESSAGE_WINDOW {
@@ -24,12 +40,24 @@ pub struct Message {
     pub text: String,
     pub deleted: bool,
     pub edits: usize,
+    #[serde(default)]
+    pub presentation: MessagePresentation,
 }
 
 #[derive(Default)]
 pub struct MessageWindow(pub Vec<Message>);
 
 impl MessageWindow {
+    pub fn prepend(&mut self, messages: impl IntoIterator<Item = Message>) {
+        for message in messages {
+            match self.0.binary_search_by_key(&message.id, |m| m.id) {
+                Ok(index) => self.0[index] = message,
+                Err(index) => self.0.insert(index, message),
+            }
+        }
+        self.0.truncate(MESSAGE_WINDOW);
+    }
+
     pub fn upsert(&mut self, message: Message) {
         match self.0.binary_search_by_key(&message.id, |m| m.id) {
             Ok(index) => self.0[index] = message,
@@ -44,7 +72,8 @@ impl MessageWindow {
 #[derive(Default)]
 pub struct Draft {
     pub text: String,
-    pending: Option<(u64, String)>,
+    pub reply: Option<ReplyDraft>,
+    pending: Option<(u64, String, Option<ReplyDraft>)>,
 }
 impl Draft {
     pub fn pending(&self) -> bool {
@@ -55,14 +84,17 @@ impl Draft {
         {
             return None;
         }
-        self.pending = Some((nonce, self.text.clone()));
+        self.pending = Some((nonce, self.text.clone(), self.reply.clone()));
         Some(self.text.clone())
     }
     pub fn finish(&mut self, nonce: u64, success: bool) {
-        if self.pending.as_ref().is_some_and(|(id, _)| *id == nonce) {
-            let (_, sent) = self.pending.take().expect("matching pending message");
+        if self.pending.as_ref().is_some_and(|(id, _, _)| *id == nonce) {
+            let (_, sent, reply) = self.pending.take().expect("matching pending message");
             if success && self.text == sent {
                 self.text.clear();
+            }
+            if success && self.reply == reply {
+                self.reply = None;
             }
         }
     }
@@ -81,6 +113,7 @@ pub(crate) fn fixture(chat_id: i64, channel_id: Option<i64>, id: i32, text: &str
         text: text.into(),
         deleted: false,
         edits: 0,
+        presentation: Default::default(),
     }
 }
 
@@ -98,6 +131,25 @@ mod tests {
         assert_eq!(window.0.len(), MESSAGE_WINDOW);
         assert_eq!(window.0.first().unwrap().id, 701);
         assert_eq!(window.0.last().unwrap().text, "edited");
+    }
+
+    #[test]
+    fn older_pages_can_reach_the_start_without_loading_all_history_into_ram() {
+        let mut window = MessageWindow::default();
+        for id in 951..=1000 {
+            window.upsert(fixture(1, None, id, "latest"));
+        }
+        for end in (1..=19).rev().map(|n| n * 50) {
+            window.prepend((end - 49..=end).map(|id| fixture(1, None, id, "older")));
+            assert!(window.0.len() <= MESSAGE_WINDOW);
+            assert!(window.0.windows(2).all(|p| p[0].id < p[1].id));
+            assert_eq!(window.0[0].id, end - 49);
+        }
+        assert_eq!(window.0.first().unwrap().id, 1);
+        assert_eq!(window.0.last().unwrap().id, 300);
+        window.prepend([fixture(1, None, 1, "updated")]);
+        assert_eq!(window.0[0].text, "updated");
+        assert_eq!(window.0.len(), 300);
     }
 
     #[test]
@@ -134,5 +186,30 @@ mod tests {
         draft.begin(3).unwrap();
         draft.finish(3, true);
         assert!(draft.text.is_empty());
+    }
+    #[test]
+    fn reply_context_survives_failure_and_a_late_ack_cannot_clear_a_new_reply() {
+        let reply = |id| ReplyDraft {
+            id,
+            author: "Sender".into(),
+            text: "Quoted".into(),
+        };
+        let mut draft = Draft {
+            text: "answer".into(),
+            reply: Some(reply(10)),
+            ..Default::default()
+        };
+        draft.begin(1).unwrap();
+        draft.finish(1, false);
+        assert_eq!(draft.reply, Some(reply(10)));
+        draft.begin(2).unwrap();
+        draft.reply = Some(reply(20));
+        draft.finish(2, true);
+        assert_eq!(draft.reply, Some(reply(20)));
+        assert!(draft.text.is_empty());
+        draft.text = "new".into();
+        draft.begin(3).unwrap();
+        draft.finish(3, true);
+        assert!(draft.reply.is_none());
     }
 }

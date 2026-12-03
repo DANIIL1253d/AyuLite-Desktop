@@ -30,7 +30,10 @@ mod folder_tests {
         let archive = client.iter_dialogs().folder_id(1);
         assert_eq!(main.request.folder_id, Some(0));
         assert_eq!(archive.request.folder_id, Some(1));
+        assert!(main.request.exclude_pinned);
+        assert!(archive.request.exclude_pinned);
         assert_eq!(client.iter_dialogs().request.folder_id, None);
+        assert!(!client.iter_dialogs().request.exclude_pinned);
     }
 }
 
@@ -38,11 +41,13 @@ mod folder_tests {
 pub type DialogIter = IterBuffer<tl::functions::messages::GetDialogs, Dialog>;
 
 impl DialogIter {
-    /// Restrict iteration to the main list (0) or archive (1).
+    /// Restrict iteration to unpinned dialogs in the main list (0) or archive (1).
+    /// Load pins separately with [`Client::get_pinned_dialogs`].
     /// Set this before requesting the first dialog.
     pub fn folder_id(mut self, folder_id: i32) -> Self {
         assert!(matches!(folder_id, 0 | 1), "folder_id must be 0 or 1");
         self.request.folder_id = Some(folder_id);
+        self.request.exclude_pinned = true;
         self
     }
 
@@ -158,6 +163,23 @@ impl DialogIter {
 
 /// Method implementations related to open conversations.
 impl Client {
+    /// Return the ordered pinned dialogs of the main list (0) or archive (1).
+    pub async fn get_pinned_dialogs(&self, folder_id: i32) -> Result<Vec<Dialog>, InvocationError> {
+        assert!(matches!(folder_id, 0 | 1), "folder_id must be 0 or 1");
+        let tl::enums::messages::PeerDialogs::Dialogs(mut data) = self
+            .invoke(&tl::functions::messages::GetPinnedDialogs { folder_id })
+            .await?;
+        let peers = self.build_peer_map(data.users, data.chats).await;
+        for raw in &data.dialogs {
+            if let tl::enums::Dialog::Dialog(d) = raw
+                && let (tl::enums::Peer::Channel(channel), Some(pts)) = (&d.peer, d.pts) {
+                self.0.session.set_update_state(UpdateState::Channel {id: channel.channel_id, pts}).await?;
+            }
+        }
+        Ok(data.dialogs.into_iter().filter(|d| !matches!(d, tl::enums::Dialog::Folder(_)))
+            .map(|raw| Dialog::new(self, raw, &mut data.messages, peers.handle())).collect())
+    }
+
     /// Returns a new iterator over the dialogs.
     ///
     /// While iterating, the update state for any broadcast channel or megagroup will be set if it was unknown before.

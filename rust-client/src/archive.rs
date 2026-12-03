@@ -138,6 +138,9 @@ impl Archive {
                     ))?;
                 }
             }
+            if table == "messages" && !columns.iter().any(|c| c == "presentation") {
+                connection.execute_batch("ALTER TABLE messages ADD COLUMN presentation BLOB")?;
+            }
         }
         Ok(Self(connection))
     }
@@ -227,10 +230,20 @@ impl Archive {
         } else {
             protect::seal(message.text.as_bytes())?
         };
+        let presentation = if message.presentation == Default::default() {
+            None
+        } else {
+            let plain = zeroize::Zeroizing::new(serde_json::to_vec(&message.presentation)?);
+            if plain.len() > 64 * 1024 {
+                return Err("Message presentation is too large".into());
+            }
+            Some(protect::seal(&plain)?)
+        };
         tx.execute(
-            "INSERT INTO messages(chat_id,message_id,channel_id,timestamp,outgoing,deleted,body,revision,event_pts)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(chat_id,message_id) DO UPDATE SET
+            "INSERT INTO messages(chat_id,message_id,channel_id,timestamp,outgoing,deleted,body,revision,event_pts,presentation)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(chat_id,message_id) DO UPDATE SET
             body=excluded.body, deleted=excluded.deleted, outgoing=excluded.outgoing,revision=excluded.revision,
+            presentation=coalesce(excluded.presentation,messages.presentation),
             event_pts=CASE WHEN excluded.event_pts=0 AND excluded.revision=messages.revision AND excluded.body=messages.body THEN messages.event_pts ELSE excluded.event_pts END",
             params![
                 message.chat_id,
@@ -241,7 +254,8 @@ impl Archive {
                 deleted,
                 body,
                 message.revision,
-                message.sequence
+                message.sequence,
+                presentation
             ],
         )?;
         tx.commit()?;
@@ -295,7 +309,7 @@ impl Archive {
         let mut statement = self.0.prepare_cached(
             "SELECT chat_id,channel_id,message_id,timestamp,
             outgoing,deleted,body,(SELECT COUNT(*) FROM edits e WHERE e.chat_id=m.chat_id
-                AND e.message_id=m.message_id),revision,event_pts FROM messages m
+                AND e.message_id=m.message_id),revision,event_pts,presentation FROM messages m
             WHERE chat_id=?1 AND (?3 IS NULL OR message_id < ?3)
             ORDER BY message_id DESC LIMIT ?2",
         )?;
@@ -314,6 +328,14 @@ impl Archive {
                 deleted: row.get(5)?,
                 text: String::from_utf8(protect::open(&body)?)?,
                 edits: usize::try_from(row.get::<_, i64>(7)?)?,
+                presentation: row
+                    .get::<_, Option<Vec<u8>>>(10)?
+                    .map(|cipher| -> Result<_> {
+                        let plain = zeroize::Zeroizing::new(protect::open(&cipher)?);
+                        Ok(serde_json::from_slice(&plain)?)
+                    })
+                    .transpose()?
+                    .unwrap_or_default(),
             });
         }
         messages.reverse();
@@ -527,5 +549,72 @@ mod tests {
         db.commit_batch(&state).unwrap();
         assert!(db.messages(1, 10).unwrap()[0].deleted);
         assert_eq!(db.checkpoint().unwrap().unwrap().pts, 42);
+    }
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+    #[test]
+    fn upgrading_an_old_schema_preserves_the_original_ciphertext_and_messages() {
+        let mut archive = Archive::memory().unwrap();
+        archive
+            .record(
+                &crate::model::fixture(1, None, 10, "legacy private text"),
+                true,
+            )
+            .unwrap();
+        let body: Vec<u8> = archive
+            .0
+            .query_row("SELECT body FROM messages", [], |r| r.get(0))
+            .unwrap();
+        archive
+            .0
+            .execute_batch("ALTER TABLE messages DROP COLUMN presentation")
+            .unwrap();
+        let upgraded = Archive::initialize(archive.0).unwrap();
+        let unchanged: Vec<u8> = upgraded
+            .0
+            .query_row("SELECT body FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(body, unchanged);
+        let messages = upgraded.messages(1, 50).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text, "legacy private text");
+        assert_eq!(messages[0].presentation, Default::default());
+    }
+    #[test]
+    fn authors_and_reply_context_roundtrip_encrypted_and_legacy_rows_remain_readable() {
+        let mut archive = Archive::memory().unwrap();
+        let mut message = crate::model::fixture(1, None, 2, "body");
+        archive.record(&message, true).unwrap();
+        assert_eq!(
+            archive.messages(1, 50).unwrap()[0].presentation,
+            Default::default()
+        );
+        message.presentation = crate::model::MessagePresentation {
+            sender_id: Some(5),
+            sender: "private-sender-marker".into(),
+            reply_to: Some(1),
+            ..Default::default()
+        };
+        archive.record(&message, true).unwrap();
+        let cipher: Vec<u8> = archive
+            .0
+            .query_row("SELECT presentation FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            !cipher
+                .windows(b"private-sender-marker".len())
+                .any(|w| w == b"private-sender-marker")
+        );
+        assert_eq!(
+            archive.messages(1, 50).unwrap()[0].presentation,
+            message.presentation
+        );
+        let expected = message.presentation.clone();
+        message.presentation = Default::default();
+        archive.record(&message, true).unwrap();
+        assert_eq!(archive.messages(1, 50).unwrap()[0].presentation, expected);
     }
 }

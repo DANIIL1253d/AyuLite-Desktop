@@ -7,10 +7,10 @@ fn main() {
             .set("FileDescription", "AyuLite Rust Desktop")
             .set("OriginalFilename", "AyuLiteRust.exe")
             .set("LegalCopyright", "AyuLite contributors")
-            .set_version_info(winresource::VersionInfo::FILEVERSION, 0x0000_0001_0005_0000)
+            .set_version_info(winresource::VersionInfo::FILEVERSION, 0x0000_0001_0006_0000)
             .set_version_info(
                 winresource::VersionInfo::PRODUCTVERSION,
-                0x0000_0001_0005_0000,
+                0x0000_0001_0006_0000,
             );
         resource
             .compile()

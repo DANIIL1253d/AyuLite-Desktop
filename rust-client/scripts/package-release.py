@@ -13,8 +13,8 @@ import zipfile
 
 root = Path(__file__).resolve().parents[1]
 version = tomllib.loads((root / 'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
-portable_docs = ['features.md', 'performance.md', 'changes-0.1.1.md', 'changes-0.1.2.md', 'changes-0.1.3.md', 'changes-0.1.4.md', 'changes-0.1.5.md']
-upstream_licenses = ['accesskit-MIT.txt', 'clipboard-win-BSL.txt', 'egui-MIT.txt', 'gl-rs-APACHE.txt', 'profiling-MIT.txt']
+portable_docs = ['features.md', 'performance.md', 'changes-0.1.1.md', 'changes-0.1.2.md', 'changes-0.1.3.md', 'changes-0.1.4.md', 'changes-0.1.5.md', 'changes-0.1.6.md']
+upstream_licenses = ['accesskit-MIT.txt', 'clipboard-win-BSL.txt', 'egui-MIT.txt', 'gl-rs-APACHE.txt', 'profiling-MIT.txt', 'dasp-MIT.txt', 'symphonia-MPL-2.0.txt']
 registry_roots = list((Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')) / 'registry/src').glob('*'))
 registry = next((p for p in registry_roots if (p / 'egui-0.33.3').is_dir()), Path('/nonexistent'))
 
@@ -85,7 +85,7 @@ def licenses():
         if manifest.get('repository'):
             notes.append(manifest['repository'])
         candidates = [p for p in source.rglob('*') if p.is_file() and
-                      (re.search(r'license|licence|copyright|notice|^ofl\.|^ufl\.', p.name, re.I) or
+                      (re.search(r'license|licence|copyright|copying|notice|^ofl\.|^ufl\.', p.name, re.I) or
                        ('fonts' in p.parts and p.suffix == '.txt')) and p.stat().st_size < 2_000_000]
         if not candidates:
             if name == 'qrcodegen':
@@ -105,6 +105,8 @@ def licenses():
                          'accesskit-MIT.txt' if name.startswith('accesskit') else
                          'clipboard-win-BSL.txt' if name == 'clipboard-win' else
                          'gl-rs-APACHE.txt' if name in {'gl_generator','khronos_api'} else
+                         'dasp-MIT.txt' if name == 'dasp_sample' else
+                         'symphonia-MPL-2.0.txt' if name in {'symphonia','symphonia-core','symphonia-format-ogg','symphonia-metadata','symphonia-utils-xiph'} else
                          'profiling-MIT.txt' if name == 'profiling' else None)
                 if group:
                     candidates = [root/'scripts/licenses'/group]

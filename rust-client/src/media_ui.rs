@@ -665,7 +665,13 @@ impl Viewer {
                     }
                     ui.label(item.kind.label());
                     if item.playback_extension().is_some()
-                        && ui.button("Открыть в приложении Windows").clicked()
+                        && ui
+                            .button(if item.kind == ayulite_rust::media::MediaKind::Voice {
+                                "Слушать в клиенте"
+                            } else {
+                                "Открыть в приложении Windows"
+                            })
+                            .clicked()
                     {
                         actions.push(ViewerAction::OpenExternal(item.clone()));
                     }

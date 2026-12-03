@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod audio;
 pub mod avatars;
 pub mod backend;
 pub mod folders;
@@ -7,6 +8,7 @@ pub mod model;
 pub mod network;
 pub mod policy;
 pub mod profile;
+pub mod profile_info;
 pub mod protect;
 pub mod qr;
 pub mod session;

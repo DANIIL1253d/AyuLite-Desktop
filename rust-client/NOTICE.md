@@ -11,7 +11,8 @@ Local changes:
   import, server-directed DC migration and the existing 2FA flow; short-lived
   QR credentials are cleared when dropped.
 - `grammers-client/src/client/dialogs.rs`: a `folder_id` selector gives the main
-  chat list and archive independent pagination cursors.
+  chat list and archive independent unpinned pagination cursors. Scoped pinned
+  lists are loaded separately with `get_pinned_dialogs`.
 - `grammers-client/src/client/updates.rs`: a `next_batch` method exposes the
   complete buffered update batch for transactional archive consumers.
 - `grammers-mtsender/src/updates_receiver.rs`: channel baselines discovered
@@ -28,6 +29,15 @@ the producer from advancing to another batch before that commit.
 Other dependencies retain their own licenses. The Windows distribution includes
 the generated dependency list and available license texts. SQLite is public domain.
 The Segoe UI font, when available, is loaded from Windows and is not distributed.
+
+Voice playback uses Rodio/CPAL, Symphonia Ogg and symphonia-adapter-libopus.
+The bundled libopus license (COPYING) is included in the dependency licenses.
+The decoder and sound device start only on a playback request.
+Symphonia 0.5.5 source and the original MPL-2.0 text are available at
+https://github.com/pdeljanov/Symphonia/tree/6d533f26150953a882a6a111ebd13f0abf7129d5
+The dasp_sample 0.11.0 MIT notice is retained from
+https://github.com/RustAudio/dasp/tree/97c3bb9b2363c0b46ac1633858bf1054fd02a980
+These two license files supplement crates which omit standalone notices.
 
 Icons in `assets/settings/` and `assets/chat/` are grayscale masks from Telegram Desktop,
 via AyuGram 7.2.9, source commit d4b7546e77f93ac4c9bb53a3fcf7e9ffbbecf1b5.

@@ -1,6 +1,6 @@
 [package]
 name = "ayulite-rust"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "A native Rust Telegram desktop client"
@@ -17,6 +17,9 @@ base64 = "=0.23.1"
 qrcodegen = "=1.8.0"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
+rodio = { version = "=0.23.0", default-features = false, features = ["playback"] }
+symphonia = { version = "=0.5.5", default-features = false, features = ["ogg"] }
+symphonia-adapter-libopus = "=0.2.9"
 eframe = { version = "=0.33.3", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
 
 grammers-client = { version = "=0.12.0", default-features = false }

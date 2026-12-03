@@ -8,7 +8,7 @@ use ayulite_rust::{
     backend::{Backend, Command, Dialog, Event, MediaOrigin, Stage},
     folders::{ChatFolder, Scope, sorted_dialogs},
     media::{CatalogKind, MediaItem, StickerSetInfo},
-    model::{Draft, MessageWindow},
+    model::{Draft, MessageWindow, ReplyDraft},
     policy::Settings,
     profile::Profile,
     qr::{LoginQr, QrFlow},
@@ -22,7 +22,37 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+struct ForwardDialog {
+    source: i64,
+    id: i32,
+    text: String,
+    search: String,
+    destination: Option<i64>,
+    nonce: Option<u64>,
+}
+
+struct SharedDialog {
+    chat: i64,
+    kind: ayulite_rust::profile_info::SharedKind,
+    token: u64,
+    items: Vec<(ayulite_rust::model::Message, Option<MediaItem>)>,
+    next_before: Option<i32>,
+    loading: bool,
+    error: Option<String>,
+}
+
 pub struct App {
+    profile_info: Option<Result<Box<ayulite_rust::profile_info::Info>, String>>,
+    profile_loading: bool,
+    profile_token: u64,
+    shared: Option<SharedDialog>,
+    audio: ayulite_rust::audio::Audio,
+    pending_voice: Option<MediaItem>,
+    forward: Option<ForwardDialog>,
+    page_before: Option<i32>,
+    next_read: Instant,
+    scroll_restore: Option<(f32, i32)>,
+    scroll_reset: bool,
     media_items: HashMap<i32, MediaItem>,
     media_textures: TextureCache,
     media_catalogs: HashMap<CatalogKind, CatalogState>,
@@ -180,6 +210,17 @@ impl App {
         };
         #[allow(unused_mut)]
         let mut app = Self {
+            profile_info: None,
+            profile_loading: false,
+            profile_token: 0,
+            shared: None,
+            audio: Default::default(),
+            pending_voice: None,
+            forward: None,
+            page_before: None,
+            next_read: Instant::now(),
+            scroll_restore: None,
+            scroll_reset: true,
             media_items: HashMap::new(),
             media_textures: TextureCache::default(),
             media_catalogs: HashMap::new(),
@@ -273,6 +314,8 @@ impl App {
             && !self.folders_open
             && self.folder_editor.is_none()
             && self.versions.is_none()
+            && self.forward.is_none()
+            && self.shared.is_none()
             && self.viewer.item.is_none()
             && !self.picker.open
             && !self.ime_active
@@ -355,11 +398,48 @@ impl App {
                     && self.send(Command::SendMedia {
                         chat,
                         origin: MediaOrigin::Catalog { kind: catalog, id },
+                        reply_to: self
+                            .drafts
+                            .get(&chat)
+                            .and_then(|d| d.reply.as_ref().map(|r| r.id)),
                     })
                 {
                     self.picker.open = false;
                 }
             }
+        }
+    }
+
+    fn play_media(&mut self, origin: MediaOrigin, item: MediaItem) {
+        if self.playback.is_some() {
+            self.status = "Дождись завершения загрузки".into();
+            return;
+        }
+        let Some(extension) = item.playback_extension() else {
+            return;
+        };
+        if item.kind == ayulite_rust::media::MediaKind::Voice && item.size > 32 * 1024 * 1024 {
+            self.status = "Голосовое больше лимита встроенного проигрывателя 32 МиБ".into();
+            return;
+        }
+        match self.playback_files.allocate(extension) {
+            Ok(path) => {
+                self.nonce = self.nonce.wrapping_add(1);
+                let token = self.nonce;
+                if self.background(Command::PlayMedia {
+                    origin,
+                    token,
+                    path,
+                }) {
+                    self.playback = Some(token);
+                    self.pending_voice =
+                        (item.kind == ayulite_rust::media::MediaKind::Voice).then_some(item);
+                    self.status = "Загрузка медиа…".into();
+                } else {
+                    self.status = "Не удалось начать загрузку. Повтори действие".into();
+                }
+            }
+            Err(error) => self.status = error.to_string(),
         }
     }
 
@@ -372,28 +452,8 @@ impl App {
                     }
                 }
                 ViewerAction::OpenExternal(item) => {
-                    if self.playback.is_some() {
-                        continue;
-                    }
-                    if let (Some(origin), Some(extension)) =
-                        (self.viewer_origin, item.playback_extension())
-                    {
-                        match self.playback_files.allocate(extension) {
-                            Ok(path) => {
-                                self.nonce = self.nonce.wrapping_add(1);
-                                let token = self.nonce;
-                                if self.background(Command::PlayMedia {
-                                    origin,
-                                    token,
-                                    path,
-                                }) {
-                                    self.playback = Some(token);
-                                    self.status =
-                                        "Загрузка медиа для проигрывателя Windows…".into();
-                                }
-                            }
-                            Err(error) => self.status = error.to_string(),
-                        }
+                    if let Some(origin) = self.viewer_origin {
+                        self.play_media(origin, item);
                     }
                 }
             }
@@ -411,6 +471,12 @@ impl App {
             self.cancel_qr();
         }
         if stage == Stage::Connecting {
+            self.profile_info = None;
+            self.profile_loading = false;
+            self.shared = None;
+            self.audio = Default::default();
+            self.pending_voice = None;
+            self.forward = None;
             self.media_items.clear();
             self.media_textures.clear();
             self.media_catalogs.clear();
@@ -457,6 +523,62 @@ impl App {
 
     fn handle_event(&mut self, event: Event) {
         match event {
+            Event::Profile {
+                chat,
+                token,
+                result,
+            } => {
+                if self.selected == Some(chat) && self.profile_token == token {
+                    self.profile_loading = false;
+                    self.profile_info = Some(result);
+                }
+            }
+            Event::Shared {
+                chat,
+                token,
+                items,
+                next_before,
+            } => {
+                if let Some(shared) = self
+                    .shared
+                    .as_mut()
+                    .filter(|s| s.chat == chat && s.token == token)
+                {
+                    shared.loading = false;
+                    match items {
+                        Ok(items) => {
+                            for item in items {
+                                if !shared.items.iter().any(|(m, _)| m.id == item.0.id) {
+                                    shared.items.push(item);
+                                }
+                            }
+                            if shared.items.len() > 150 {
+                                shared.items.drain(..shared.items.len() - 150);
+                            }
+                            shared.next_before = next_before;
+                            shared.error = None;
+                        }
+                        Err(error) => shared.error = Some(error),
+                    }
+                }
+            }
+            Event::Forwarded { nonce } => {
+                if self
+                    .forward
+                    .as_ref()
+                    .is_some_and(|f| f.nonce == Some(nonce))
+                {
+                    self.forward = None;
+                    self.status = "Сообщение переслано".into();
+                }
+            }
+            Event::MediaSent { chat, reply_to } => {
+                if let Some(draft) = self.drafts.get_mut(&chat)
+                    && draft.reply.as_ref().map(|r| r.id) == reply_to
+                {
+                    draft.reply = None;
+                }
+            }
             Event::ChatSync(error) => self.chat_sync_error = error,
             Event::MessageMedia {
                 chat,
@@ -464,10 +586,13 @@ impl App {
                 items,
             } => {
                 if self.selected == Some(chat) && self.request == request {
-                    self.media_items = items
-                        .into_iter()
-                        .take(ayulite_rust::model::MESSAGE_WINDOW)
-                        .collect();
+                    if self.page_before.is_none() {
+                        self.media_items.clear();
+                    }
+                    self.media_items
+                        .extend(items.into_iter().take(ayulite_rust::model::MESSAGE_WINDOW));
+                    self.media_items
+                        .retain(|id, _| self.messages.0.iter().any(|m| m.id == *id));
                 }
             }
             Event::MediaImage {
@@ -505,8 +630,19 @@ impl App {
             Event::Playback { token, result } => {
                 if self.playback == Some(token) {
                     self.playback = None;
+                    let voice = self.pending_voice.take();
                     match result.and_then(|path| {
-                        crate::native_media::open(&path).map_err(|e| e.to_string())
+                        if let Some(voice) = voice {
+                            self.audio.play(
+                                &self.context,
+                                path,
+                                voice.id,
+                                voice.kind.label().into(),
+                                voice.duration_seconds.unwrap_or(0.0) as f32,
+                            )
+                        } else {
+                            crate::native_media::open(&path).map_err(|e| e.to_string())
+                        }
                     }) {
                         Ok(()) => self.status.clear(),
                         Err(error) => self.status = error,
@@ -534,6 +670,11 @@ impl App {
             }
             Event::Finished => {
                 self.busy = self.busy.saturating_sub(1);
+                if self.busy == 0
+                    && let Some(f) = self.forward.as_mut()
+                {
+                    f.nonce = None;
+                }
                 if self.busy == 0 {
                     self.pending_folder = None;
                 }
@@ -602,11 +743,16 @@ impl App {
                 next_before,
             } => {
                 if self.selected == Some(chat) && self.request == request {
-                    self.messages.0.clear();
                     self.next_before = next_before;
-                    for message in messages {
-                        if message.chat_id == chat {
-                            self.messages.upsert(message);
+                    if self.page_before.is_some() {
+                        self.messages
+                            .prepend(messages.into_iter().filter(|m| m.chat_id == chat));
+                    } else {
+                        self.messages.0.clear();
+                        for message in messages {
+                            if message.chat_id == chat {
+                                self.messages.upsert(message);
+                            }
                         }
                     }
                 }
@@ -629,7 +775,11 @@ impl App {
     }
 
     fn open(&mut self, chat: i64, before: Option<i32>) {
+        let older = self.selected == Some(chat) && before.is_some();
         if self.selected != Some(chat) {
+            self.profile_info = None;
+            self.profile_loading = false;
+            self.shared = None;
             self.chat_transition = Instant::now();
         }
         let request = self.request.wrapping_add(1);
@@ -638,7 +788,9 @@ impl App {
             request,
             before,
         }) {
-            self.media_items.clear();
+            if !older {
+                self.media_items.clear();
+            }
             self.media_textures.clear_full();
             self.viewer.item = None;
             self.viewer_origin = None;
@@ -646,7 +798,13 @@ impl App {
             self.revealed_spoilers.clear();
             self.selected = Some(chat);
             self.request = request;
-            self.messages.0.clear();
+            self.page_before = before;
+            self.next_read = Instant::now();
+            if !older {
+                self.messages.0.clear();
+                self.scroll_restore = None;
+                self.scroll_reset = true;
+            }
             self.next_before = None;
             self.versions = None;
         }
@@ -1301,6 +1459,13 @@ impl App {
             )
             .show(context, |ui| {
                 let mut send = false;
+                if let Some(reply) = self.drafts.get(&chat).and_then(|d| d.reply.clone()) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Ответ: {}", reply.author)).color(self.colors.accent));
+                        ui.label(RichText::new(&reply.text).small());
+                        if ui.small_button("×").on_hover_text("Отменить ответ").clicked() { self.drafts.entry(chat).or_default().reply = None; }
+                    });
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     ui.add_enabled_ui(false, |ui| {
@@ -1362,8 +1527,9 @@ impl App {
                 if send {
                     self.nonce = self.nonce.wrapping_add(1);
                     let nonce = self.nonce;
+                    let reply_to = self.drafts.get(&chat).and_then(|d| d.reply.as_ref().map(|r| r.id));
                     if let Some(text) = self.drafts.get_mut(&chat).and_then(|d| d.begin(nonce))
-                        && !self.send(Command::Send { chat, nonce, text })
+                        && !self.send(Command::Send { chat, nonce, text, reply_to })
                     {
                         self.drafts
                             .get_mut(&chat)
@@ -1372,6 +1538,10 @@ impl App {
                     }
                 }
             });
+        if self.audio.status().id != 0 {
+            egui::TopBottomPanel::bottom("voice-playback")
+                .show(context, |ui| self.audio.controls(ui));
+        }
         if self.picker.open && !self.settings_open && self.viewer.item.is_none() {
             if self.picker.tab == crate::media_ui::PickerTab::Stickers && !self.sets_requested {
                 self.sets_requested = self.background(Command::StickerSets);
@@ -1405,8 +1575,12 @@ impl App {
                 paint_wallpaper(ui, self.wallpaper.as_ref(), self.appearance.theme.tiled);
                 let mut older = None;
                 let mut edits = None;
+                let mut reply_action = None;
+                let mut forward_action = None;
+                let group = self.dialogs.iter().find(|d| d.id == chat).is_some_and(|d| matches!(d.kind, ayulite_rust::folders::DialogKind::Group | ayulite_rust::folders::DialogKind::Community));
                 let mut media_requests = Vec::new();
                 let mut view_media = None;
+                let mut voice_media = None;
                 let max_width = (ui.available_width() * 0.8).clamp(100.0, 520.0);
                 let available_height = ui.available_height();
                 let read_outbox = self
@@ -1439,23 +1613,43 @@ impl App {
                         job
                     })
                     .collect::<Vec<_>>();
-                let height =
+                let mut height =
                     jobs.iter()
                         .zip(self.messages.0.iter())
                         .map(|(job, message)| {
                             ui.painter().layout_job(job.clone()).size().y
                                 + 15.0
+                                + if group && !message.outgoing {20.0} else {0.0}
+                                + if message.presentation.forwarded_from.is_some() {18.0} else {0.0}
+                                + if message.presentation.reply_to.is_some() {48.0} else {0.0}
+                                + if message.deleted {20.0} else {0.0}
+                                + if message.edits>0 {24.0} else {0.0}
                                 + self.media_items.get(&message.id).map_or(0.0, |item| {
-                                    media_tile_size(item, max_width - 22.0).y + 5.0
+                                    media_tile_size(item, max_width - 22.0).y + 5.0 + if item.is_image() {0.0} else {20.0}
                                 })
                         })
                         .sum::<f32>();
+                let mut date=None;
+                let mut side=None;
+                for message in &self.messages.0 {
+                    let current=crate::chat_ui::display_date(message.timestamp);
+                    if date.as_ref()!=Some(&current) {height+=37.0;date=Some(current);}
+                    if side.is_some_and(|last|last!=message.outgoing) {height+=5.0;}
+                    side=Some(message.outgoing);
+                }
+                if self.next_before.is_some() || self.busy>0 {height+=26.0;}
                 let mut last_side = None;
                 let mut last_date = None;
-                egui::ScrollArea::vertical()
-                    .id_salt(("history", chat, self.request))
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, false])
+                let mut first_y=None;
+                let mut restored_y=None;
+                let reset=self.scroll_reset;
+                self.scroll_reset=false;
+                let scroll = egui::ScrollArea::vertical()
+                    .id_salt(("history", chat))
+                    .stick_to_bottom(self.page_before.is_none())
+                    .animated(!reset)
+                    .auto_shrink([false, false]);
+                let scroll = scroll
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 3.0;
@@ -1517,6 +1711,8 @@ impl App {
                                 ui.add_space(5.0);
                             }
                             last_side = Some(message.outgoing);
+                            if first_y.is_none() {first_y=Some(ui.cursor().top());}
+                            if self.scroll_restore.is_some_and(|(_,id)|id==message.id) {restored_y=Some(ui.cursor().top());}
                             ui.push_id(message.id, |ui| {
                                 ui.with_layout(
                                     egui::Layout::top_down(if message.outgoing {
@@ -1531,6 +1727,21 @@ impl App {
                                             .inner_margin(egui::Margin::symmetric(11, 6))
                                             .show(ui, |ui| {
                                                 ui.set_max_width(max_width - 22.0);
+                                                if group && !message.outgoing {
+                                                    ui.label(RichText::new(if message.presentation.sender.is_empty() {"Участник"} else {&message.presentation.sender}).strong().color(c.accent));
+                                                }
+                                                if let Some(from) = &message.presentation.forwarded_from {
+                                                    ui.label(RichText::new(if from == "Пересланное сообщение" { from.clone() } else { format!("Переслано от {from}") }).small().color(c.accent));
+                                                }
+                                                if let Some(id) = message.presentation.reply_to {
+                                                    let parent = self.messages.0.iter().find(|m| m.id == id && message.presentation.reply_chat.is_none_or(|peer|peer == chat));
+                                                    let heading = parent.map_or("Ответ на сообщение", |m| m.presentation.sender.as_str());
+                                                    let excerpt = parent.map_or_else(|| format!("Сообщение №{id}"), |m| m.text.chars().take(140).collect());
+                                                    egui::Frame::new().fill(c.history.gamma_multiply(0.5)).inner_margin(5).show(ui, |ui| {
+                                                        ui.label(RichText::new(heading).small().strong().color(c.accent));
+                                                        ui.label(RichText::new(excerpt).small());
+                                                    });
+                                                }
                                                 if let Some(item) =
                                                     self.media_items.get(&message.id)
                                                 {
@@ -1546,7 +1757,10 @@ impl App {
                                                             .revealed_spoilers
                                                             .contains(&item.id);
                                                     let key = TextureKey::thumbnail(item);
-                                                    if ui.is_rect_visible(rect) {
+                                                    if !spoiler && item.kind == ayulite_rust::media::MediaKind::Voice {
+                                                        ui.painter().rect_filled(rect,8,c.history.gamma_multiply(0.5));
+                                                        ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,"▶ Слушать голосовое",egui::FontId::proportional(14.0),c.accent);
+                                                    } else if ui.is_rect_visible(rect) {
                                                         if !spoiler
                                                             && let Some((id, size)) = self
                                                                 .media_textures
@@ -1610,6 +1824,8 @@ impl App {
                                                     if response.clicked() {
                                                         if spoiler {
                                                             self.revealed_spoilers.insert(item.id);
+                                                        } else if item.kind == ayulite_rust::media::MediaKind::Voice {
+                                                            voice_media=Some((MediaOrigin::Message {chat,id:message.id},item.clone()));
                                                         } else {
                                                             view_media = Some((
                                                                 MediaOrigin::Message {
@@ -1632,6 +1848,14 @@ impl App {
                                                     egui::Label::new(job).wrap().selectable(true),
                                                 )
                                                 .context_menu(|ui| {
+                                                    if ui.add_enabled(!message.deleted, egui::Button::new("Ответить")).clicked() {
+                                                        reply_action = Some(ReplyDraft { id: message.id, author: message.presentation.sender.clone(), text: message.text.chars().take(120).collect() });
+                                                        ui.close();
+                                                    }
+                                                    if ui.add_enabled(!message.deleted, egui::Button::new("Переслать")).clicked() {
+                                                        forward_action = Some((message.id, message.text.chars().take(180).collect::<String>()));
+                                                        ui.close();
+                                                    }
                                                     if ui
                                                         .add_enabled(
                                                             !message.text.is_empty(),
@@ -1667,8 +1891,40 @@ impl App {
                                 );
                             });
                         }
+                        if reset {ui.scroll_to_cursor(Some(egui::Align::BOTTOM));}
                     });
+                if let Some(reply) = reply_action {
+                    self.drafts.entry(chat).or_default().reply = Some(reply);
+                    context.memory_mut(|m|m.request_focus(egui::Id::new(("composer-input",chat))));
+                }
+                if let Some((id, text)) = forward_action {
+                    self.forward = Some(ForwardDialog { source: chat, id, text, search: String::new(), destination: None, nonce: None });
+                }
+                let at_bottom = scroll.state.offset.y + scroll.inner_rect.height() >= scroll.content_size.y - 8.0;
+                let scrolling_up = context.input(|i| i.raw_scroll_delta.y > 0.0);
+                if scrolling_up && scroll.state.offset.y < 80.0 && self.busy == 0 && self.next_before.is_some() {
+                    older = self.next_before;
+                }
+                if self.page_before.is_none() && at_bottom && !self.settings.ghost && self.chat_shortcuts_allowed(context)
+                    && context.input(|i|i.viewport().focused == Some(true)) && Instant::now() >= self.next_read
+                    && self.dialogs.iter().any(|d|d.id == chat && (d.unread > 0 || d.unread_mark))
+                    && let Some(max_id) = self.messages.0.iter().filter(|m|!m.deleted).map(|m|m.id).max()
+                    && self.background(Command::ReadVisible { chat, max_id }) {
+                    self.next_read = Instant::now() + Duration::from_secs(3);
+                }
+                if let Some((old_y,first))=self.scroll_restore
+                    && self.messages.0.first().is_some_and(|m|m.id<first) {
+                    let mut state=scroll.state;
+                    // Anchor the old first row even when the 300-row window drops its newest rows.
+                    state.offset.y=restored_y.map_or(0.0,|y|(state.offset.y+y-old_y).max(0.0));
+                    state.store(context,scroll.id);
+                    self.scroll_restore=None;
+                    context.request_repaint();
+                }
                 if let Some(before) = older {
+                    if before != 0 && let Some(first) = self.messages.0.first() {
+                        self.scroll_restore = Some((first_y.unwrap_or(scroll.inner_rect.top()),first.id));
+                    }
                     self.open(chat, if before == 0 { None } else { Some(before) });
                 }
                 if let Some(id) = edits {
@@ -1681,7 +1937,252 @@ impl App {
                     self.viewer_origin = Some(origin);
                     self.viewer.item = Some(item);
                 }
+                if let Some((origin,item))=voice_media {self.play_media(origin,item);}
             });
+    }
+
+    fn open_shared(
+        &mut self,
+        chat: i64,
+        kind: ayulite_rust::profile_info::SharedKind,
+        before: Option<i32>,
+    ) {
+        self.nonce = self.nonce.wrapping_add(1);
+        let token = self.nonce;
+        let items = if before.is_some() {
+            self.shared
+                .take()
+                .filter(|s| s.chat == chat && s.kind == kind)
+                .map_or(Vec::new(), |s| s.items)
+        } else {
+            Vec::new()
+        };
+        let loading = self.background(Command::Shared {
+            chat,
+            kind,
+            before,
+            token,
+        });
+        self.shared = Some(SharedDialog {
+            chat,
+            kind,
+            token,
+            items,
+            next_before: before,
+            loading,
+            error: (!loading).then(|| "Не удалось начать загрузку. Повтори".into()),
+        });
+    }
+
+    fn shared_ui(&mut self, context: &egui::Context) {
+        let Some(shared) = self.shared.as_mut() else {
+            return;
+        };
+        let mut close = false;
+        let mut next = false;
+        let mut open = None;
+        let mut requests = Vec::new();
+        let result = egui::Modal::new(egui::Id::new("shared-media")).show(context, |ui| {
+            ui.set_width((context.content_rect().width() - 72.0).clamp(240.0, 620.0));
+            ui.horizontal(|ui| {
+                ui.heading(shared.kind.label());
+                close = ui.button("Закрыть").clicked();
+            });
+            egui::ScrollArea::vertical()
+                .id_salt(("shared-items", shared.chat, shared.kind))
+                .max_height((context.content_rect().height() - 190.0).max(120.0))
+                .show_rows(ui, 92.0, shared.items.len(), |ui, range| {
+                    for (message, item) in &shared.items[range] {
+                        ui.push_id(message.id, |ui| {
+                            ui.horizontal(|ui| {
+                                if let Some(item) = item {
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        egui::vec2(100.0, 78.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let key = TextureKey::thumbnail(item);
+                                    let spoiler =
+                                        item.spoiler && !self.revealed_spoilers.contains(&item.id);
+                                    if !spoiler
+                                        && let Some((id, size)) =
+                                            self.media_textures.get(key, Instant::now())
+                                    {
+                                        crate::media_ui::paint_fit(ui.painter(), id, size, rect);
+                                    } else {
+                                        ui.painter().rect_filled(rect, 6, self.colors.in_bg);
+                                        ui.painter().text(
+                                            rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            if spoiler {
+                                                "Спойлер"
+                                            } else if item.kind
+                                                == ayulite_rust::media::MediaKind::Voice
+                                            {
+                                                "▶"
+                                            } else {
+                                                item.kind.label()
+                                            },
+                                            egui::FontId::proportional(14.0),
+                                            self.colors.accent,
+                                        );
+                                        if ui.is_rect_visible(rect)
+                                            && !spoiler
+                                            && item.kind != ayulite_rust::media::MediaKind::Voice
+                                            && let Some(token) =
+                                                self.media_textures.request(key, Instant::now())
+                                        {
+                                            requests.push((
+                                                MediaOrigin::Message {
+                                                    chat: shared.chat,
+                                                    id: message.id,
+                                                },
+                                                item.clone(),
+                                                token,
+                                            ));
+                                        }
+                                    }
+                                    if response.clicked() && spoiler {
+                                        self.revealed_spoilers.insert(item.id);
+                                    } else if response.clicked() {
+                                        open = Some((
+                                            MediaOrigin::Message {
+                                                chat: shared.chat,
+                                                id: message.id,
+                                            },
+                                            item.clone(),
+                                        ));
+                                    }
+                                }
+                                ui.vertical(|ui| {
+                                    if let Some(item) = item {
+                                        ui.label(&item.name);
+                                    }
+                                    ui.add(
+                                        egui::Label::new(
+                                            message.text.chars().take(180).collect::<String>(),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(crate::chat_ui::display_date(
+                                            message.timestamp,
+                                        ))
+                                        .small()
+                                        .color(self.colors.secondary),
+                                    );
+                                    if let Some(url) = message.text.split_whitespace().find(|s| {
+                                        s.starts_with("https://") || s.starts_with("http://")
+                                    }) {
+                                        ui.hyperlink_to(
+                                            "Открыть ссылку",
+                                            url.trim_end_matches(['.', ',', ')', ']']),
+                                        );
+                                    }
+                                });
+                            })
+                        });
+                    }
+                });
+            if shared.loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Загрузка…");
+                });
+            } else if shared.items.is_empty() && shared.error.is_none() {
+                ui.label("В этом разделе пока нет сообщений");
+            }
+            if let Some(error) = &shared.error {
+                ui.label(error);
+                next = ui.button("Повторить").clicked();
+            } else if shared.next_before.is_some() && !shared.loading {
+                next = ui.button("Загрузить ещё").clicked();
+            }
+        });
+        let (chat, kind, before) = (shared.chat, shared.kind, shared.next_before);
+        if close || (result.should_close() && self.viewer.item.is_none()) {
+            self.shared = None;
+            return;
+        }
+        for (origin, item, token) in requests {
+            self.request_media(origin, &item, token, false);
+        }
+        if let Some((origin, item)) = open {
+            if item.kind == ayulite_rust::media::MediaKind::Voice {
+                self.play_media(origin, item);
+            } else {
+                self.viewer_origin = Some(origin);
+                self.viewer.item = Some(item);
+            }
+        }
+        if next {
+            self.open_shared(chat, kind, before);
+        }
+    }
+
+    fn forward_ui(&mut self, context: &egui::Context) {
+        let Some(forward) = self.forward.as_mut() else {
+            return;
+        };
+        let mut confirm = None;
+        let mut close = false;
+        let response = egui::Modal::new(egui::Id::new("forward-message")).show(context, |ui| {
+            ui.set_width((context.content_rect().width() - 70.0).clamp(240.0, 420.0));
+            ui.heading("Переслать сообщение");
+            ui.label(&forward.text);
+            ui.add(egui::TextEdit::singleline(&mut forward.search).hint_text("Кому переслать"));
+            let query = forward.search.to_lowercase();
+            egui::ScrollArea::vertical()
+                .max_height(280.0)
+                .show(ui, |ui| {
+                    for dialog in self
+                        .dialogs
+                        .iter()
+                        .filter(|d| d.name.to_lowercase().contains(&query))
+                    {
+                        ui.selectable_value(
+                            &mut forward.destination,
+                            Some(dialog.id),
+                            &dialog.name,
+                        );
+                    }
+                });
+            ui.horizontal(|ui| {
+                close = ui
+                    .add_enabled(forward.nonce.is_none(), egui::Button::new("Отмена"))
+                    .clicked();
+                if ui
+                    .add_enabled(
+                        forward.destination.is_some() && forward.nonce.is_none() && self.busy == 0,
+                        egui::Button::new("Переслать"),
+                    )
+                    .clicked()
+                {
+                    confirm = forward.destination;
+                }
+                if forward.nonce.is_some() {
+                    ui.spinner();
+                }
+            });
+        });
+        if close || (response.should_close() && forward.nonce.is_none()) {
+            self.forward = None;
+            return;
+        }
+        if let Some(destination) = confirm {
+            let forward = self.forward.as_ref().expect("open forward dialog");
+            let (source, id) = (forward.source, forward.id);
+            self.nonce = self.nonce.wrapping_add(1);
+            let nonce = self.nonce;
+            if self.send(Command::Forward {
+                source,
+                id,
+                destination,
+                nonce,
+            }) {
+                self.forward.as_mut().expect("open forward dialog").nonce = Some(nonce);
+            }
+        }
     }
 
     fn contact_info(&mut self, context: &egui::Context) {
@@ -1694,12 +2195,28 @@ impl App {
             return;
         };
         let c = self.colors;
+        if self.info_open && self.profile_info.is_none() && !self.profile_loading {
+            self.nonce = self.nonce.wrapping_add(1);
+            let token = self.nonce;
+            if self.background(Command::Profile {
+                chat: dialog.id,
+                token,
+            }) {
+                self.profile_loading = true;
+                self.profile_token = token;
+            } else {
+                self.profile_info =
+                    Some(Err("Не удалось запросить профиль. Нажми «Обновить»".into()));
+            }
+        }
         let texture = if self.info_open {
             visible_avatar(&mut self.avatars, self.backend.as_ref(), context, &dialog)
         } else {
             None
         };
         let mut close = false;
+        let mut refresh = false;
+        let mut category = None;
         let mut contents = |ui: &mut egui::Ui| {
             ui.set_min_width(260.0);
             ui.horizontal(|ui| {
@@ -1720,15 +2237,99 @@ impl App {
                 ui.add_space(24.0);
             });
             ui.separator();
-            egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(20, 16))
+            egui::ScrollArea::vertical()
+                .id_salt(("profile-fields", dialog.id))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Уведомления").color(c.accent));
-                    ui.label(if dialog.muted {
-                        "Без звука"
-                    } else {
-                        "Включены"
-                    });
+                    if self.profile_loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Загрузка профиля…");
+                        });
+                    }
+                    if let Some(Err(error)) = &self.profile_info {
+                        ui.label(error);
+                    }
+                    if let Some(Ok(info)) = &self.profile_info {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(20, 12))
+                            .show(ui, |ui| {
+                                for (label, value) in [
+                                    ("Телефон", info.phone.as_deref()),
+                                    ("Имя пользователя", info.username.as_deref()),
+                                    (
+                                        "О себе",
+                                        (!info.about.is_empty()).then_some(info.about.as_str()),
+                                    ),
+                                    ("День рождения", info.birthday.as_deref()),
+                                    ("Личный канал", info.personal_channel.as_deref()),
+                                ] {
+                                    if let Some(value) = value {
+                                        ui.add(egui::Label::new(value).wrap().selectable(true));
+                                        ui.label(RichText::new(label).small().color(c.secondary));
+                                        ui.add_space(16.0);
+                                    }
+                                }
+                                ui.add(egui::Label::new(dialog.id.to_string()).selectable(true));
+                                ui.label(RichText::new("ID").small().color(c.secondary));
+                                if let Some(count) = info.members {
+                                    ui.label(format!("{count} участников"));
+                                }
+                                if let Some(count) = info.gifts.filter(|n| *n > 0) {
+                                    ui.label(format!("Подарки: {count}"));
+                                }
+                            });
+                        ui.separator();
+                        for (kind, count) in &info.counters {
+                            if *count > 0
+                                && ui
+                                    .add(
+                                        egui::Button::new(format!(
+                                            "{}{count}  {}",
+                                            if info.counters_inexact { "≈" } else { "" },
+                                            kind.label()
+                                        ))
+                                        .frame(false)
+                                        .min_size(egui::vec2(ui.available_width(), 36.0)),
+                                    )
+                                    .clicked()
+                            {
+                                category = Some(*kind);
+                            }
+                        }
+                        if let Some(error) = &info.counter_error {
+                            ui.label(RichText::new(error).small().color(c.secondary));
+                        }
+                        if info.common_count > 0 {
+                            ui.collapsing(
+                                format!("{} общих групп", info.common_count),
+                                |ui| {
+                                    for name in &info.common_groups {
+                                        ui.label(name);
+                                    }
+                                    if let Some(error) = &info.common_error {
+                                        ui.label(error);
+                                    } else if info.common_groups.len() < info.common_count as usize
+                                    {
+                                        ui.label(format!(
+                                            "Показаны первые {} групп",
+                                            info.common_groups.len()
+                                        ));
+                                    }
+                                },
+                            );
+                        }
+                    }
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(20, 16))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Уведомления").color(c.accent));
+                            ui.label(if dialog.muted {
+                                "Без звука"
+                            } else {
+                                "Включены"
+                            });
+                            refresh = ui.button("Обновить профиль").clicked();
+                        });
                     ui.add_space(20.0);
                     ui.label(RichText::new("Расположение").color(c.accent));
                     ui.label(if dialog.archived {
@@ -1757,6 +2358,13 @@ impl App {
         }
         if close {
             self.info_open = false;
+        }
+        if refresh {
+            self.profile_info = None;
+            self.profile_loading = false;
+        }
+        if let Some(kind) = category {
+            self.open_shared(dialog.id, kind, None);
         }
     }
 
@@ -2111,6 +2719,7 @@ impl App {
                 outgoing: false,
                 deleted: false,
                 edits: 0,
+                presentation: Default::default(),
             },
             ayulite_rust::model::Message {
                 chat_id: 1,
@@ -2123,6 +2732,7 @@ impl App {
                 outgoing: true,
                 deleted: false,
                 edits: 0,
+                presentation: Default::default(),
             },
             ayulite_rust::model::Message {
                 chat_id: 1,
@@ -2137,8 +2747,21 @@ impl App {
                 outgoing: false,
                 deleted: false,
                 edits: 0,
+                presentation: Default::default(),
             },
         ];
+        for message in &mut self.messages.0 {
+            message.presentation.sender = if message.outgoing {
+                "Вы"
+            } else if message.id == 1 {
+                "Алексей"
+            } else {
+                "Мария"
+            }
+            .into();
+        }
+        self.messages.0[1].presentation.reply_to = Some(1);
+        self.messages.0[2].presentation.forwarded_from = Some("Тестовый канал".into());
         for dialog in &mut self.dialogs {
             dialog.status = if dialog.id == 1 {
                 "группа"
@@ -2209,7 +2832,7 @@ impl App {
         }
         if matches!(
             screen.as_str(),
-            "media" | "viewer" | "emoji" | "stickers" | "gifs"
+            "media" | "viewer" | "emoji" | "stickers" | "gifs" | "profile" | "shared" | "voice"
         ) {
             let make_item = |id, kind, name: &str, mime: &str| MediaItem {
                 id,
@@ -2298,6 +2921,34 @@ impl App {
             self.media_catalogs
                 .insert(CatalogKind::SavedGifs, CatalogState::Ready(gifs));
             self.sets_requested = true;
+            if screen == "voice" {
+                let voice = make_item(
+                    13001,
+                    ayulite_rust::media::MediaKind::Voice,
+                    "Голосовое сообщение",
+                    "audio/ogg",
+                );
+                self.media_items.insert(3, voice);
+                self.messages.0[2].text = "Нажми, чтобы послушать в клиенте".into();
+            }
+            if screen == "shared" {
+                self.shared = Some(SharedDialog {
+                    chat: 1,
+                    kind: ayulite_rust::profile_info::SharedKind::Photos,
+                    token: 1,
+                    items: (0..5)
+                        .map(|id| {
+                            let mut message = self.messages.0[0].clone();
+                            message.id = 100 + id;
+                            message.text = format!("Материал встречи {}", id + 1);
+                            (message, Some(photo.clone()))
+                        })
+                        .collect(),
+                    next_before: Some(95),
+                    loading: false,
+                    error: None,
+                });
+            }
             if screen == "viewer" {
                 let token = self
                     .media_textures
@@ -2337,6 +2988,45 @@ impl App {
             }
         }
         match screen.as_str() {
+            "profile" => {
+                use ayulite_rust::profile_info::{Info, SharedKind};
+                self.dialogs[0].name = "Алексей".into();
+                self.dialogs[0].kind = ayulite_rust::folders::DialogKind::User;
+                self.dialogs[0].status = "был(а) недавно".into();
+                self.info_open = true;
+                self.profile_info = Some(Ok(Box::new(Info {
+                    phone: Some("+7 000 000-00-00".into()),
+                    username: Some("@ayulite_fixture".into()),
+                    about: "Синтетический профиль для проверки интерфейса".into(),
+                    birthday: Some("3 декабря".into()),
+                    personal_channel: Some("Дневник проекта".into()),
+                    common_count: 2,
+                    common_groups: vec!["Команда AyuLite".into(), "Дизайн".into()],
+                    gifts: Some(1),
+                    counters: SharedKind::ALL
+                        .into_iter()
+                        .zip([24, 5, 12, 1, 16, 4, 8])
+                        .collect(),
+                    ..Default::default()
+                })));
+            }
+            "reply" => {
+                self.drafts.entry(1).or_default().reply = Some(ReplyDraft {
+                    id: 1,
+                    author: "Алексей".into(),
+                    text: "Привет! Собрали новый интерфейс.".into(),
+                });
+            }
+            "forward" => {
+                self.forward = Some(ForwardDialog {
+                    source: 1,
+                    id: 1,
+                    text: "Привет! Собрали новый интерфейс.".into(),
+                    search: String::new(),
+                    destination: Some(2),
+                    nonce: None,
+                });
+            }
             "appearance" => {
                 self.settings_open = true;
                 self.settings_panel.page = crate::settings::Page::Appearance;
@@ -2499,6 +3189,8 @@ impl App {
             }
             self.sidebar(context);
             self.chat(context);
+            self.forward_ui(context);
+            self.shared_ui(context);
         } else {
             egui::CentralPanel::default().show(context, |ui| self.welcome(ui));
         }
@@ -2710,6 +3402,9 @@ mod tests {
         let mut app = ready_fixture(&ctx);
         app.selected = Some(1);
         app.request = 12;
+        app.messages
+            .0
+            .push(conversation_message(1, "known history row"));
         let item = MediaItem {
             id: 25,
             kind: ayulite_rust::media::MediaKind::Photo,
@@ -2811,6 +3506,362 @@ mod tests {
         app.dialogs_done = [true, true];
         app.drafts.entry(1).or_default().text = "Unsent fixture".into();
         app
+    }
+
+    fn conversation_message(id: i32, text: &str) -> ayulite_rust::model::Message {
+        ayulite_rust::model::Message {
+            chat_id: 1,
+            channel_id: None,
+            id,
+            timestamp: 100,
+            revision: 100,
+            sequence: 0,
+            outgoing: false,
+            text: text.into(),
+            deleted: false,
+            edits: 0,
+            presentation: Default::default(),
+        }
+    }
+
+    #[test]
+    fn profile_and_shared_results_reject_stale_chats_and_keep_bounded_pages() {
+        use ayulite_rust::profile_info::{Info, SharedKind};
+        let ctx = egui::Context::default();
+        let mut app = ready_fixture(&ctx);
+        app.selected = Some(1);
+        app.profile_token = 4;
+        app.profile_loading = true;
+        for (chat, token) in [(2, 4), (1, 3)] {
+            app.handle_event(Event::Profile {
+                chat,
+                token,
+                result: Ok(Box::new(Info::default())),
+            });
+            assert!(app.profile_info.is_none() && app.profile_loading);
+        }
+        app.handle_event(Event::Profile {
+            chat: 1,
+            token: 4,
+            result: Ok(Box::new(Info {
+                phone: Some("+70000000000".into()),
+                about: "Public profile fixture".into(),
+                ..Default::default()
+            })),
+        });
+        assert!(!app.profile_loading);
+        assert_eq!(
+            app.profile_info
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .phone
+                .as_deref(),
+            Some("+70000000000")
+        );
+        app.shared = Some(SharedDialog {
+            chat: 1,
+            kind: SharedKind::Photos,
+            token: 5,
+            items: Vec::new(),
+            next_before: None,
+            loading: true,
+            error: None,
+        });
+        app.handle_event(Event::Shared {
+            chat: 1,
+            token: 4,
+            items: Ok(vec![(conversation_message(999, "stale"), None)]),
+            next_before: None,
+        });
+        assert!(app.shared.as_ref().unwrap().items.is_empty());
+        for page in 0..4 {
+            app.handle_event(Event::Shared {
+                chat: 1,
+                token: 5,
+                items: Ok((0..50)
+                    .map(|id| {
+                        (
+                            conversation_message(300 - page * 50 - id, "shared fixture"),
+                            None,
+                        )
+                    })
+                    .collect()),
+                next_before: Some(250 - page * 50),
+            });
+        }
+        let shared = app.shared.as_ref().unwrap();
+        assert_eq!(shared.items.len(), 150);
+        assert_eq!(shared.items[0].0.id, 250);
+        app.set_stage(Stage::Connecting);
+        assert!(app.profile_info.is_none() && app.shared.is_none());
+    }
+
+    #[test]
+    fn group_authors_reply_blocks_and_profile_fields_are_rendered() {
+        use ayulite_rust::profile_info::Info;
+        let ctx = egui::Context::default();
+        let mut app = ready_fixture(&ctx);
+        app.appearance.motion = ayulite_rust::theme::Motion::Off;
+        app.appearance.install(&ctx);
+        app.selected = Some(1);
+        app.dialogs.push(Dialog {
+            id: 1,
+            name: "Public group".into(),
+            kind: ayulite_rust::folders::DialogKind::Group,
+            ..Default::default()
+        });
+        let mut first = conversation_message(1, "Original public message");
+        first.presentation.sender = "Alice fixture".into();
+        let mut second = conversation_message(2, "Public answer");
+        second.presentation.sender = "Bob fixture".into();
+        second.presentation.reply_to = Some(1);
+        second.presentation.forwarded_from = Some("Source fixture".into());
+        app.messages.0 = vec![first, second];
+        for _ in 0..3 {
+            gui_frame(&mut app, &ctx, vec![]);
+        }
+        let output = gui_frame(&mut app, &ctx, vec![]);
+        for label in [
+            "Alice fixture",
+            "Bob fixture",
+            "Original public message",
+            "Переслано от Source fixture",
+        ] {
+            assert!(text_position(&output, label).is_some(), "missing {label}");
+        }
+        app.info_open = true;
+        app.profile_info = Some(Ok(Box::new(Info {
+            phone: Some("+70000000000".into()),
+            username: Some("@public_fixture".into()),
+            about: "Public biography".into(),
+            ..Default::default()
+        })));
+        gui_frame(&mut app, &ctx, vec![]);
+        let output = gui_frame(&mut app, &ctx, vec![]);
+        for label in ["+70000000000", "@public_fixture", "Public biography"] {
+            assert!(text_position(&output, label).is_some(), "missing {label}");
+        }
+    }
+
+    #[test]
+    fn reply_and_forward_menus_preserve_the_draft_and_require_explicit_destination() {
+        let ctx = egui::Context::default();
+        let mut app = ready_fixture(&ctx);
+        app.appearance.motion = ayulite_rust::theme::Motion::Off;
+        app.appearance.install(&ctx);
+        app.selected = Some(1);
+        app.messages
+            .0
+            .push(conversation_message(1, "Reply menu fixture"));
+        for action in ["Ответить", "Переслать"] {
+            for _ in 0..3 {
+                gui_frame(&mut app, &ctx, vec![]);
+            }
+            let output = gui_frame(&mut app, &ctx, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("Reply menu fixture") => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let clip = output
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("Reply menu fixture") => {
+                        Some(s.clip_rect)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                clip.contains(pos),
+                "message menu target {pos:?} outside {clip:?}"
+            );
+            let output = mouse_click(&mut app, &ctx, pos, egui::PointerButton::Secondary);
+            let output = if text_position(&output, action).is_some() {
+                output
+            } else {
+                gui_frame(&mut app, &ctx, vec![])
+            };
+            let pos = text_position(&output, action).unwrap_or_else(|| {
+                panic!(
+                    "missing action {action}, popup={}, labels={:?}",
+                    egui::Popup::is_any_open(&ctx),
+                    output
+                        .shapes
+                        .iter()
+                        .filter_map(|s| if let egui::Shape::Text(t) = &s.shape {
+                            Some(t.galley.text())
+                        } else {
+                            None
+                        })
+                        .collect::<Vec<_>>()
+                )
+            });
+            mouse_click(&mut app, &ctx, pos, egui::PointerButton::Primary);
+            assert_eq!(app.drafts[&1].text, "Unsent fixture");
+            assert_eq!(app.busy, 0);
+        }
+        assert_eq!(app.drafts[&1].reply.as_ref().unwrap().id, 1);
+        assert_eq!(app.forward.as_ref().unwrap().id, 1);
+        assert!(app.forward.as_ref().unwrap().destination.is_none());
+        assert!(!app.chat_shortcuts_allowed(&ctx));
+        app.handle_event(Event::Forwarded { nonce: 99 });
+        assert!(app.forward.is_some());
+        app.forward.as_mut().unwrap().nonce = Some(5);
+        app.handle_event(Event::Forwarded { nonce: 5 });
+        assert!(app.forward.is_none());
+    }
+
+    #[test]
+    fn older_history_preserves_the_visible_anchor_when_the_window_is_full() {
+        let ctx = egui::Context::default();
+        let mut app = ready_fixture(&ctx);
+        app.appearance.motion = ayulite_rust::theme::Motion::Off;
+        app.appearance.install(&ctx);
+        app.selected = Some(1);
+        app.page_before = Some(100);
+        app.scroll_reset = false;
+        app.next_before = Some(100);
+        app.messages.0 = (100..400)
+            .map(|id| conversation_message(id, &format!("History anchor {id}")))
+            .collect();
+        for _ in 0..3 {
+            gui_frame(&mut app, &ctx, vec![]);
+        }
+        let output = gui_frame(&mut app, &ctx, vec![]);
+        let old = text_position(&output, "History anchor 100").unwrap().y;
+        let button = text_position(&output, "Предыдущие сообщения").unwrap();
+        mouse_click(&mut app, &ctx, button, egui::PointerButton::Primary);
+        assert!(app.scroll_restore.is_some());
+        app.status.clear();
+        app.handle_event(Event::History {
+            chat: 1,
+            request: app.request,
+            messages: (50..100)
+                .map(|id| conversation_message(id, &format!("History anchor {id}")))
+                .collect(),
+            next_before: Some(50),
+        });
+        gui_frame(&mut app, &ctx, vec![]);
+        let output = gui_frame(&mut app, &ctx, vec![]);
+        let new = text_position(&output, "History anchor 100").unwrap().y;
+        assert!((old - new).abs() < 2.0, "anchor moved from {old} to {new}");
+        assert_eq!(app.messages.0.len(), 300);
+        assert_eq!(app.messages.0[0].id, 50);
+        assert!(app.scroll_restore.is_none());
+    }
+
+    #[test]
+    fn shared_spoilers_stay_hidden_even_when_the_thumbnail_is_already_cached() {
+        let ctx = egui::Context::default();
+        let mut app = ready_fixture(&ctx);
+        let item = MediaItem {
+            id: 25,
+            kind: ayulite_rust::media::MediaKind::Photo,
+            name: "Spoiler fixture".into(),
+            mime_type: "image/png".into(),
+            size: 16,
+            width: 2,
+            height: 2,
+            duration_seconds: None,
+            emoji: String::new(),
+            spoiler: true,
+        };
+        let key = TextureKey::thumbnail(&item);
+        let token = app.media_textures.request(key, Instant::now()).unwrap();
+        app.media_textures.finish(
+            &ctx,
+            key,
+            token,
+            Some(ayulite_rust::media::DecodedImage {
+                width: 2,
+                height: 2,
+                rgba: vec![255; 16],
+            }),
+            Instant::now(),
+        );
+        let texture = app.media_textures.get(key, Instant::now()).unwrap().0;
+        app.shared = Some(SharedDialog {
+            chat: 1,
+            kind: ayulite_rust::profile_info::SharedKind::Photos,
+            token: 1,
+            items: vec![(conversation_message(1, "Hidden fixture"), Some(item))],
+            next_before: None,
+            loading: false,
+            error: None,
+        });
+        for _ in 0..3 {
+            gui_frame(&mut app, &ctx, vec![]);
+        }
+        let output = gui_frame(&mut app, &ctx, vec![]);
+        let shows_image = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape,egui::Shape::Mesh(m) if m.texture_id==texture))
+        };
+        assert!(!shows_image(&output));
+        let reveal = text_position(&output, "Спойлер").unwrap();
+        mouse_click(&mut app, &ctx, reveal, egui::PointerButton::Primary);
+        let output = gui_frame(&mut app, &ctx, vec![]);
+        assert!(shows_image(&output));
+        assert!(app.viewer.item.is_none());
+        assert!(app.playback.is_none());
+    }
+
+    #[test]
+    fn opening_latest_history_places_the_last_voice_above_the_composer() {
+        let ctx = egui::Context::default();
+        let mut app = ready_fixture(&ctx);
+        app.appearance.motion = ayulite_rust::theme::Motion::Off;
+        app.appearance.install(&ctx);
+        app.selected = Some(1);
+        app.messages.0 = (1..=100)
+            .map(|id| conversation_message(id, "History fixture"))
+            .collect();
+        app.media_items.insert(
+            100,
+            MediaItem {
+                id: 25,
+                kind: ayulite_rust::media::MediaKind::Voice,
+                name: "Voice fixture".into(),
+                mime_type: "audio/ogg".into(),
+                size: 10,
+                width: 0,
+                height: 0,
+                duration_seconds: Some(1.0),
+                emoji: String::new(),
+                spoiler: false,
+            },
+        );
+        for _ in 0..3 {
+            gui_frame(&mut app, &ctx, vec![]);
+        }
+        let output = gui_frame(&mut app, &ctx, vec![]);
+        let (pos, clip) = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("▶ Слушать голосовое") => {
+                    Some((t.visual_bounding_rect().center(), s.clip_rect))
+                }
+                _ => None,
+            })
+            .expect("voice button");
+        assert!(
+            clip.contains(pos),
+            "last voice at {pos:?} clipped by {clip:?}"
+        );
     }
 
     fn gui_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
@@ -2969,6 +4020,7 @@ mod tests {
             text: "Copy fixture\nSecond line".into(),
             deleted: false,
             edits: 0,
+            presentation: Default::default(),
         });
         let mut output = gui_frame(&mut app, &ctx, vec![]);
         for _ in 0..3 {
@@ -3353,6 +4405,7 @@ mod tests {
                     text: "Public test message".into(),
                     deleted: true,
                     edits: 1,
+                    presentation: Default::default(),
                 });
                 app.versions = Some((1, 1, vec!["Public old text".into()]));
             }
