@@ -60,6 +60,76 @@ fn local_time(timestamp: i64) -> Option<windows_sys::Win32::Foundation::SYSTEMTI
     Some(local)
 }
 
+pub fn search_result_row(
+    ui: &mut egui::Ui,
+    message: &ayulite_rust::model::Message,
+) -> egui::Response {
+    let c = colors(ui.ctx());
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 88.0), egui::Sense::click());
+    let excerpt = message
+        .text
+        .replace(['\n', '\r'], " ")
+        .chars()
+        .take(180)
+        .collect::<String>();
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            format!("Открыть сообщение: {excerpt}"),
+        )
+    });
+    if ui.is_rect_visible(rect) {
+        if response.hovered() {
+            ui.painter().rect_filled(rect, 5, c.hover);
+        }
+        let pos = rect.left_top() + egui::vec2(8.0, 6.0);
+        text(
+            ui.painter(),
+            if message.presentation.sender.is_empty() {
+                "Сообщение"
+            } else {
+                &message.presentation.sender
+            },
+            pos,
+            rect.width() - 70.0,
+            13.0,
+            c.accent,
+        );
+        ui.painter().text(
+            rect.right_top() + egui::vec2(-8.0, 6.0),
+            egui::Align2::RIGHT_TOP,
+            display_time(message.timestamp),
+            egui::FontId::proportional(11.0),
+            c.secondary,
+        );
+        let mut job = egui::text::LayoutJob::simple(
+            excerpt,
+            egui::FontId::proportional(13.0),
+            c.text,
+            rect.width() - 16.0,
+        );
+        job.wrap.max_rows = 2;
+        ui.painter().galley(
+            pos + egui::vec2(0.0, 22.0),
+            ui.painter().layout_job(job),
+            c.text,
+        );
+        text(
+            ui.painter(),
+            &display_date(message.timestamp),
+            pos + egui::vec2(0.0, 62.0),
+            rect.width() - 16.0,
+            11.0,
+            c.secondary,
+        );
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Перейти к сообщению")
+}
+
 pub fn icon_button(
     ui: &mut egui::Ui,
     icons: &Icons,

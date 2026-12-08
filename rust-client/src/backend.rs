@@ -115,6 +115,19 @@ pub enum MediaOrigin {
 }
 
 pub enum Command {
+    Search {
+        chat: i64,
+        query: String,
+        before: Option<i32>,
+        token: u64,
+    },
+    CancelSearch,
+    Locate {
+        chat: i64,
+        id: i32,
+        request: u64,
+        local: bool,
+    },
     Profile {
         chat: i64,
         token: u64,
@@ -188,6 +201,22 @@ pub enum Command {
 }
 
 pub enum Event {
+    Deleted {
+        channel: Option<i64>,
+        ids: Vec<i32>,
+        keep: bool,
+    },
+    Search {
+        chat: i64,
+        token: u64,
+        result: std::result::Result<crate::search::Page, String>,
+    },
+    Located {
+        chat: i64,
+        id: i32,
+        request: u64,
+        result: std::result::Result<crate::search::Location, String>,
+    },
     Profile {
         chat: i64,
         token: u64,
@@ -475,6 +504,7 @@ async fn run_connection(
         dirty_peers: HashSet::new(),
         self_id: 0,
         view: None,
+        located_ids: None,
         login: None,
         password: None,
         qr_generation: None,
@@ -623,6 +653,7 @@ async fn update_pump(
 }
 
 struct Worker {
+    located_ids: Option<Vec<i32>>,
     unresolved_peers: HashSet<i64>,
     media_sources: HashMap<(i64, i32), crate::media::MediaSource>,
     shared_sources: HashMap<(i64, i32), crate::media::MediaSource>,
@@ -705,6 +736,115 @@ impl Worker {
         }
     }
 
+    fn located_history(
+        &mut self,
+        chat: i64,
+        id: i32,
+        request: u64,
+        messages: Vec<TelegramMessage>,
+    ) -> Result<crate::search::Location> {
+        let next_before = messages.iter().map(|m| m.id()).min().filter(|id| *id > 1);
+        let mut items = Vec::new();
+        let mut sources = HashMap::new();
+        for message in messages.into_iter().take(crate::search::PAGE_SIZE + 1) {
+            let record = message_record(&message)?;
+            if record.chat_id != chat || record.id <= 0 {
+                continue;
+            }
+            self.archive
+                .record_snapshot(&record, self.settings.keep_edits)?;
+            // Read back the protected record so a late snapshot cannot undo a deletion policy.
+            let saved = self
+                .archive
+                .messages_before(chat, 1, record.id.checked_add(1))?
+                .pop()
+                .filter(|m| m.id == record.id);
+            if let Some(saved) = saved {
+                let source = (!saved.deleted)
+                    .then(|| crate::media::from_message(&message))
+                    .flatten();
+                let media = source.as_ref().map(|source| source.item());
+                if let Some(source) = source {
+                    sources.insert((chat, record.id), source);
+                }
+                items.push((saved, media));
+            }
+        }
+        if !items.iter().any(|(m, _)| m.id == id) {
+            return Err("Сообщение недоступно с текущими настройками хранения".into());
+        }
+        self.located_ids = Some(items.iter().map(|(message, _)| message.id).collect());
+        self.view = Some(View {
+            chat,
+            request,
+            before: Some(id),
+            next_before,
+        });
+        self.media_sources = sources;
+        Ok(crate::search::Location { items, next_before })
+    }
+
+    fn history_messages(&self) -> Result<Vec<Message>> {
+        let Some(view) = self.view else {
+            return Ok(Vec::new());
+        };
+        if let Some(ids) = &self.located_ids {
+            let mut messages = Vec::new();
+            for id in ids.iter().take(MESSAGE_WINDOW) {
+                if let Some(message) = self
+                    .archive
+                    .messages_before(view.chat, 1, id.checked_add(1))?
+                    .pop()
+                    .filter(|m| m.id == *id)
+                {
+                    messages.push(message);
+                }
+            }
+            messages.sort_by_key(|m| m.id);
+            Ok(messages)
+        } else {
+            self.archive
+                .messages_before(view.chat, MESSAGE_WINDOW, view.before)
+        }
+    }
+
+    fn locate_cached(
+        &mut self,
+        chat: i64,
+        id: i32,
+        request: u64,
+    ) -> Result<Option<crate::search::Location>> {
+        if !self.view.is_some_and(|view| view.chat == chat) {
+            return Ok(None);
+        }
+        let messages = self.history_messages()?;
+        if !messages.iter().any(|m| m.id == id) {
+            return Ok(None);
+        }
+        let next_before = older_cursor(self.view.and_then(|view| view.next_before), &messages);
+        self.located_ids = Some(messages.iter().map(|m| m.id).collect());
+        self.view = Some(View {
+            chat,
+            request,
+            before: Some(id),
+            next_before,
+        });
+        let items = messages
+            .into_iter()
+            .map(|m| {
+                let media = (!m.deleted)
+                    .then(|| {
+                        self.media_sources
+                            .get(&(chat, m.id))
+                            .map(|source| source.item())
+                    })
+                    .flatten();
+                (m, media)
+            })
+            .collect();
+        Ok(Some(crate::search::Location { items, next_before }))
+    }
+
     async fn run(
         &mut self,
         updates: tokio::sync::mpsc::Receiver<grammers_session::updates::UpdatesLike>,
@@ -781,6 +921,10 @@ impl Worker {
         let (sender, mut batches) = mpsc::channel(1);
         let mut avatars = tokio::task::JoinSet::new();
         let mut media_jobs = tokio::task::JoinSet::new();
+        let mut search_jobs = tokio::task::JoinSet::new();
+        let mut search_request = None;
+        let mut location_jobs = tokio::task::JoinSet::new();
+        let mut location_request = None;
         loop {
             if self.ready && pump.is_none() {
                 if self.archive.checkpoint()?.is_none() {
@@ -855,6 +999,52 @@ impl Worker {
                 }
                 command = commands.recv() => {
                     let Some(command) = command else { return Ok(false); };
+                    if matches!(&command, Command::CancelSearch) {
+                        search_jobs.abort_all();
+                        search_request = None;
+                        continue;
+                    }
+                    if let Command::Search { chat, query, before, token } = &command {
+                        search_jobs.abort_all();
+                        let (chat, query, before, token) = (*chat, query.clone(), *before, *token);
+                        search_request = Some((chat, token));
+                        if let Some(peer) = self.peers.get(&chat).copied().filter(|_| self.ready) {
+                            let client = self.client.clone();
+                            search_jobs.spawn(async move {
+                                let result = tokio::time::timeout(Duration::from_secs(20), crate::search::fetch(&client, peer, chat, &query, before))
+                                    .await.map_err(|_| "Поиск не завершился вовремя. Повтори запрос".to_owned())
+                                    .and_then(|r| r.map_err(|e| e.to_string()));
+                                (chat, token, result)
+                            });
+                        } else { events.send(Event::Search { chat, token, result: Err("Диалог ещё не загружен или нет соединения".into()) }).await; }
+                        continue;
+                    }
+                    if matches!(&command, Command::Open { .. }) {
+                        location_jobs.abort_all();
+                        location_request = None;
+                    }
+                    if let Command::Locate { chat, id, request, local } = &command {
+                        location_jobs.abort_all();
+                        let (chat, id, request) = (*chat, *id, *request);
+                        location_request = Some((chat, request));
+                        if *local {
+                            match self.locate_cached(chat, id, request) {
+                                Ok(Some(location)) => { events.send(Event::Located { chat, id, request, result: Ok(location) }).await; continue; }
+                                Err(error) => { events.send(Event::Located { chat, id, request, result: Err(error.to_string()) }).await; continue; }
+                                Ok(None) => {}
+                            }
+                        }
+                        if let Some(peer) = self.peers.get(&chat).copied().filter(|_| self.ready) {
+                            let client = self.client.clone();
+                            location_jobs.spawn(async move {
+                                let result = tokio::time::timeout(Duration::from_secs(20), crate::search::locate(&client, peer, id))
+                                    .await.map_err(|_| "Сообщение не загрузилось вовремя. Повтори переход".to_owned())
+                                    .and_then(|r| r.map_err(|e| e.to_string()));
+                                (chat, id, request, result)
+                            });
+                        } else { events.send(Event::Located { chat, id, request, result: Err("Диалог ещё не загружен или нет соединения".into()) }).await; }
+                        continue;
+                    }
                     if let Command::Profile {chat,token} = &command {
                         let (chat,token)=(*chat,*token);
                         if let Some(peer)=self.peers.get(&chat).copied().filter(|_|self.ready && media_jobs.len()<2) {
@@ -954,6 +1144,29 @@ impl Worker {
                     if let Some((chat,nonce)) = sent && self.last_acked != Some((chat,nonce)) { events.send(Event::Sent {chat,nonce,success:false}).await; }
                     if !background_read { events.send(Event::Finished).await; }
                 }
+                search = search_jobs.join_next(), if !search_jobs.is_empty() => {
+                    if let Some(Ok((chat, token, result))) = search
+                        && search_request == Some((chat, token)) {
+                        search_request = None;
+                        let result = result.and_then(|mut page| {
+                            let mut items = Vec::new();
+                            for message in page.items {
+                                if !self.archive.is_deleted(message.channel_id, message.id).map_err(|e| e.to_string())? { items.push(message); }
+                            }
+                            page.items = items;
+                            Ok(page)
+                        });
+                        events.send(Event::Search { chat, token, result }).await;
+                    }
+                }
+                location = location_jobs.join_next(), if !location_jobs.is_empty() => {
+                    if let Some(Ok((chat, id, request, result))) = location
+                        && location_request == Some((chat, request)) {
+                        location_request = None;
+                        let result = result.and_then(|messages| self.located_history(chat, id, request, messages).map_err(|e| e.to_string()));
+                        events.send(Event::Located { chat, id, request, result }).await;
+                    }
+                }
                 avatar=avatars.join_next(), if !avatars.is_empty()=> {
                     if let Some(Ok((chat,photo,bytes)))=avatar { events.send(Event::Avatar {chat,photo,bytes}).await; }
                 }
@@ -968,10 +1181,12 @@ impl Worker {
                                     if messages.len()==50 {next_before=messages.iter().map(|m|m.id()).min();}
                                     let mut items=Vec::new();
                                     for message in messages {
+                                        let record = message_record(&message).map_err(|e| e.to_string())?;
+                                        if self.archive.is_deleted(record.channel_id, record.id).map_err(|e| e.to_string())? { continue; }
                                         let source=crate::media::from_message(&message);
                                         let item=source.as_ref().map(|s|s.item());
                                         if let Some(source)=source {self.shared_sources.insert((chat,message.id()),source);}
-                                        items.push((message_record(&message).map_err(|e|e.to_string())?,item));
+                                        items.push((record,item));
                                     }
                                     Ok(items)
                                 });
@@ -1365,6 +1580,7 @@ impl Worker {
                 request,
                 before,
             } if self.ready => {
+                self.located_ids = None;
                 let peer = *self.peers.get(&chat).ok_or("Диалог ещё не загружен")?;
                 let cached_ids: HashSet<_> = self
                     .archive
@@ -1563,13 +1779,14 @@ impl Worker {
         if let Some(View {
             chat,
             request,
-            before,
             next_before,
+            ..
         }) = self.view
         {
-            let messages = self.archive.messages_before(chat, MESSAGE_WINDOW, before)?;
+            let messages = self.history_messages()?;
             let media = messages
                 .iter()
+                .filter(|m| !m.deleted)
                 .filter_map(|m| {
                     self.media_sources
                         .get(&(chat, m.id))
@@ -1700,6 +1917,13 @@ impl Worker {
                     deletion.messages(),
                     self.settings.keep_deleted,
                 )?;
+                events
+                    .send(Event::Deleted {
+                        channel: deletion.channel_id(),
+                        ids: deletion.messages().to_vec(),
+                        keep: self.settings.keep_deleted,
+                    })
+                    .await;
                 Ok(refresh)
             }
             Update::Raw(raw) => {
@@ -1926,6 +2150,7 @@ mod tests {
             dirty_peers: HashSet::new(),
             self_id: 0,
             view: None,
+            located_ids: None,
             login: None,
             password: None,
             qr_generation: None,
@@ -1970,6 +2195,62 @@ mod tests {
             .await,
             Ok(Ok(()))
         ));
+
+        worker.peers.insert(42, peer);
+        for id in [1, 2, i32::MAX] {
+            worker
+                .archive
+                .record(&crate::model::fixture(42, None, id, "original"), true)
+                .unwrap();
+        }
+        worker.view = Some(View {
+            chat: 42,
+            request: 1,
+            before: None,
+            next_before: Some(1),
+        });
+        let located = worker.locate_cached(42, i32::MAX, 2).unwrap().unwrap();
+        assert_eq!(located.items.len(), 3);
+        assert_eq!(worker.view.unwrap().before, Some(i32::MAX));
+        let (_control, offline) = watch::channel(Control {
+            settings: worker.settings,
+            generation: 0,
+        });
+        // There is no network runner; accidentally treating a cached jump as live would time out.
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                worker.command(
+                    Command::ReadVisible {
+                        chat: 42,
+                        max_id: i32::MAX
+                    },
+                    &mut events,
+                    &offline
+                )
+            )
+            .await,
+            Ok(Ok(()))
+        ));
+        let mut edited = crate::model::fixture(42, None, 2, "edited while located");
+        edited.revision = 10000;
+        worker.archive.record(&edited, true).unwrap();
+        worker.archive.delete(None, &[1], false).unwrap();
+        worker.archive.delete(None, &[2], true).unwrap();
+        worker.history(&mut events).await.unwrap();
+        let Some(Event::History {
+            request: 2,
+            messages,
+            ..
+        }) = receiver.recv().await
+        else {
+            panic!("expected refreshed historical view");
+        };
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].id, 2);
+        assert!(messages[0].deleted);
+        assert_eq!(messages[0].text, "edited while located");
+        assert_eq!(messages[1].id, i32::MAX);
     }
 }
 
@@ -1990,7 +2271,7 @@ fn media_hydration_ids(
         .collect()
 }
 
-fn message_record(message: &TelegramMessage) -> Result<Message> {
+pub(crate) fn message_record(message: &TelegramMessage) -> Result<Message> {
     let peer = message.peer_id();
     Ok(Message {
         chat_id: peer.bot_api_dialog_id().ok_or("Unsupported peer")?,

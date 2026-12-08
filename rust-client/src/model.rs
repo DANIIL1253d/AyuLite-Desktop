@@ -73,7 +73,7 @@ impl MessageWindow {
 pub struct Draft {
     pub text: String,
     pub reply: Option<ReplyDraft>,
-    pending: Option<(u64, String, Option<ReplyDraft>)>,
+    pending: Option<(u64, String, Option<i32>)>,
 }
 impl Draft {
     pub fn pending(&self) -> bool {
@@ -84,16 +84,16 @@ impl Draft {
         {
             return None;
         }
-        self.pending = Some((nonce, self.text.clone(), self.reply.clone()));
+        self.pending = Some((nonce, self.text.clone(), self.reply.as_ref().map(|r| r.id)));
         Some(self.text.clone())
     }
     pub fn finish(&mut self, nonce: u64, success: bool) {
         if self.pending.as_ref().is_some_and(|(id, _, _)| *id == nonce) {
-            let (_, sent, reply) = self.pending.take().expect("matching pending message");
+            let (_, sent, reply_id) = self.pending.take().expect("matching pending message");
             if success && self.text == sent {
                 self.text.clear();
             }
-            if success && self.reply == reply {
+            if success && self.reply.as_ref().map(|r| r.id) == reply_id {
                 self.reply = None;
             }
         }
@@ -187,6 +187,25 @@ mod tests {
         draft.finish(3, true);
         assert!(draft.text.is_empty());
     }
+    #[test]
+    fn acknowledged_reply_clears_after_its_preview_changes_while_sending() {
+        let mut draft = Draft {
+            text: "answer".into(),
+            reply: Some(ReplyDraft {
+                id: 10,
+                author: "Sender".into(),
+                text: "Quoted".into(),
+            }),
+            ..Default::default()
+        };
+        draft.begin(1).unwrap();
+        draft.reply.as_mut().unwrap().text = "Сообщение удалено".into();
+        draft.text = "Next draft".into();
+        draft.finish(1, true);
+        assert!(draft.reply.is_none());
+        assert_eq!(draft.text, "Next draft");
+    }
+
     #[test]
     fn reply_context_survives_failure_and_a_late_ack_cannot_clear_a_new_reply() {
         let reply = |id| ReplyDraft {

@@ -11,5 +11,6 @@ pub mod profile;
 pub mod profile_info;
 pub mod protect;
 pub mod qr;
+pub mod search;
 pub mod session;
 pub mod theme;

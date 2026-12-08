@@ -13,7 +13,7 @@ import zipfile
 
 root = Path(__file__).resolve().parents[1]
 version = tomllib.loads((root / 'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
-portable_docs = ['features.md', 'performance.md', 'changes-0.1.1.md', 'changes-0.1.2.md', 'changes-0.1.3.md', 'changes-0.1.4.md', 'changes-0.1.5.md', 'changes-0.1.6.md']
+portable_docs = ['features.md', 'performance.md', 'changes-0.1.1.md', 'changes-0.1.2.md', 'changes-0.1.3.md', 'changes-0.1.4.md', 'changes-0.1.5.md', 'changes-0.1.6.md', 'changes-0.1.7.md']
 upstream_licenses = ['accesskit-MIT.txt', 'clipboard-win-BSL.txt', 'egui-MIT.txt', 'gl-rs-APACHE.txt', 'profiling-MIT.txt', 'dasp-MIT.txt', 'symphonia-MPL-2.0.txt']
 registry_roots = list((Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')) / 'registry/src').glob('*'))
 registry = next((p for p in registry_roots if (p / 'egui-0.33.3').is_dir()), Path('/nonexistent'))

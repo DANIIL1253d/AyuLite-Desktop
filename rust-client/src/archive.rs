@@ -288,6 +288,14 @@ impl Archive {
         self.messages_before(chat, limit, None)
     }
 
+    pub fn is_deleted(&self, channel: Option<i64>, id: i32) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deletions WHERE scope=?1 AND message_id=?2)",
+            params![channel.unwrap_or(0), id],
+            |row| row.get(0),
+        )
+    }
+
     pub fn has_any(&self, chat: i64, ids: &[i32]) -> rusqlite::Result<bool> {
         let mut statement = self.0.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id=?1 AND message_id=?2)",
